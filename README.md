@@ -78,6 +78,30 @@ Receives `{ "kind": "document" | "query", "model": "...", "texts": ["..."] }` on
 }
 ```
 
+#### Python + fastembed (no Ollama, no daemon)
+
+A ready-to-use one-shot script is included at [`scripts/local-embed.py`](scripts/local-embed.py). It uses [fastembed](https://github.com/qdrant/fastembed) (ONNX) and supports model aliases `bge-small` (default, 384-dim), `bge-base`, and `minilm`:
+
+```bash
+uv venv ~/.local/embed-venv
+uv pip install --python ~/.local/embed-venv/bin/python fastembed
+# Warm the model cache once (the first run downloads ~130 MB)
+echo '{"kind":"query","model":"bge-small","texts":["warmup"]}' \
+  | ~/.local/embed-venv/bin/python scripts/local-embed.py > /dev/null
+```
+
+```json
+{
+  "sqliteHistory": {
+    "embedProvider": "command",
+    "embedModel": "bge-small",
+    "embedCommand": "/Users/you/.local/embed-venv/bin/python /path/to/scripts/local-embed.py"
+  }
+}
+```
+
+Query-time embeddings have a **3 second timeout** in the extension, so keep script startup fast — a warm `fastembed` run is ~0.3s, while cold model loads or larger models may miss the cutoff. Generate document embeddings once with `/history-embed` (30s per batch of 32).
+
 ### 4. FTS5 + SQL only (no embeddings)
 
 ```json
