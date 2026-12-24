@@ -1,0 +1,32 @@
+{
+  "name": "pi-extension-sqlite-history",
+  "version": "0.1.0",
+  "description": "Local SQLite + FTS5 + Ollama semantic search extension for Pi session transcripts, turns, and tool calls",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "author": "John Grubb",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JGrubb/pi-extension-sqlite-history.git"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --test test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "changelogPath": "./CHANGELOG.md"
+  }
+}
