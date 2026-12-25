@@ -159,12 +159,43 @@ export async function synthesizeTrajectory(
   }
   const prompt = buildPrompt(window, opts);
   const result = await ctx.modelRegistry.complete(model, {
-    messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+    // `timestamp` is required on UserMessage; the pi-messages gateway rejects messages
+    // without a finite one (400: "context.messages[0].timestamp must be a finite number"),
+    // which made every synthesis call come back as an opaque empty response.
+    messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
     ...(opts.maxTokens ? { maxTokens: opts.maxTokens } : {}),
   });
   const text = extractText(result);
-  if (!text.trim()) throw new Error("Trajectory synthesis returned an empty response.");
+  if (!text.trim()) throw new Error(`Trajectory synthesis returned an empty response.${describeEmptyResult(result)}`);
   return text.trim();
+}
+
+/**
+ * Build a short diagnostic for an empty completion. Models that stream reasoning can burn the
+ * entire output budget on thinking and return no text blocks, and provider errors come back as a
+ * message with `stopReason: "error"` rather than a thrown exception — both previously surfaced as
+ * a bare "empty response" and, in the injection path, were swallowed.
+ */
+function describeEmptyResult(result: unknown): string {
+  if (!result || typeof result !== "object") return "";
+  const r = result as Record<string, any>;
+  const parts: string[] = [];
+  if (typeof r.stopReason === "string") parts.push(`stopReason=${r.stopReason}`);
+  if (typeof r.errorMessage === "string" && r.errorMessage) parts.push(`error=${r.errorMessage}`);
+  if (Array.isArray(r.content)) {
+    const types = r.content.map((b: any) => (b && typeof b === "object" ? String(b.type ?? "?") : typeof b));
+    parts.push(`content=[${types.join(",")}]`);
+    const thinkingChars = r.content.reduce(
+      (n: number, b: any) => n + (b && b.type === "thinking" && typeof b.thinking === "string" ? b.thinking.length : 0),
+      0,
+    );
+    if (thinkingChars) parts.push(`thinkingChars=${thinkingChars}`);
+  }
+  if (r.usage && typeof r.usage === "object") {
+    const out = r.usage.outputTokens ?? r.usage.output_tokens;
+    if (typeof out === "number") parts.push(`outputTokens=${out}`);
+  }
+  return parts.length ? ` (${parts.join(", ")})` : "";
 }
 
 /** Pull plain text out of the completion result across the shapes pi-ai may return. */

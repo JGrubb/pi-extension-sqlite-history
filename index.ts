@@ -3,7 +3,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { DatabaseSync } from "node:sqlite";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { dirname, join } from "node:path";
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { Type } from "typebox";
 import { ensureSchema, openDb, resolveDbPath, resolveSessionsDir } from "./db.ts";
 import { embedPendingTurns } from "./embeddings.ts";
@@ -205,6 +205,19 @@ export default function (pi: ExtensionAPI) {
   }
   let injectedThisSession = false;
 
+  /** Opt-in diagnostics (`PI_HISTORY_DEBUG=1`): appended to `history-debug.log` beside the DB. */
+  function debugLog(message: string): void {
+    if (process.env.PI_HISTORY_DEBUG !== "1") return;
+    try {
+      appendFileSync(
+        join(dirname(dbPath), "history-debug.log"),
+        `${new Date().toISOString()} [trajectory-inject] ${message}\n`,
+      );
+    } catch {
+      // diagnostics must never break a turn
+    }
+  }
+
   function recordInjection(project: string): void {
     lastInjectByProject.set(project, Date.now());
     // Bound the file: cooldowns expire well before this many projects accumulate.
@@ -269,8 +282,9 @@ export default function (pi: ExtensionAPI) {
           display: true,
         },
       };
-    } catch {
+    } catch (err) {
       // Never block a session on briefing failure; fall through to the normal prompt.
+      debugLog(`injection failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
       injectedThisSession = true;
       return;
     }

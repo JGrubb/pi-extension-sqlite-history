@@ -2,6 +2,13 @@
 
 All notable changes to `pi-extension-sqlite-history` are documented in this file.
 
+## [0.3.1] - 2026-12-25
+
+### Fixed
+- **Synthesis requests rejected by the pi-messages gateway.** `synthesizeTrajectory` sent a `UserMessage` without a `timestamp`, which the Radius gateway rejects with `400: context.messages[0].timestamp must be a finite number`. The provider reports this as a message with `stopReason: "error"` and empty content, so every `history_trajectory` call and every session-start injection failed (the injection path swallowed the error, leaving no briefing and no cooldown record). The user message now carries `timestamp: Date.now()`.
+- Empty-response errors now include `stopReason`, `errorMessage`, content block types, thinking size, and output tokens instead of a bare "empty response".
+- Add `PI_HISTORY_DEBUG=1` diagnostics: injection failures append to `history-debug.log` beside the database.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
