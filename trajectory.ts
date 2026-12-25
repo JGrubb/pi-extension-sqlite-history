@@ -42,6 +42,12 @@ export interface TrajectoryConfig {
   promptTemplate?: string;
   /** Appended as the `{{CUSTOM_INSTRUCTIONS}}` block. */
   customInstructions?: string;
+  /** Whether to inject a briefing automatically at session start. */
+  injectOnSessionStart: boolean;
+  /** Skip injection until the window has at least this many sessions (0 = always inject). */
+  injectMinSessions: number;
+  /** Suppress repeated injection within this many hours for the same project. */
+  injectCooldownHours: number;
 }
 
 export const DEFAULT_TRAJECTORY_ENABLED = true;
@@ -110,6 +116,22 @@ export function resolveTrajectoryConfig(): TrajectoryConfig {
     customInstructions:
       process.env.PI_HISTORY_TRAJECTORY_INSTRUCTIONS ??
       (typeof cfg.trajectoryInstructions === "string" ? cfg.trajectoryInstructions : undefined),
+
+    // Injection is ON by default because that is the behaviour it replaces: the memory
+    // extension injected a briefing at session start, and losing that silently would be a
+    // regression. It is gated by the same flags as everything else, plus a minimum window
+    // size and a cooldown so short or repeat sessions do not pay for a briefing.
+    injectOnSessionStart:
+      envBool(process.env.PI_HISTORY_TRAJECTORY_INJECT) ?? cfg.trajectoryInject !== false,
+    injectMinSessions:
+      envInt(process.env.PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS) ??
+      envInt(cfg.trajectoryInjectMinSessions) ??
+      2,
+    injectCooldownHours: (() => {
+      const raw = process.env.PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS ?? cfg.trajectoryInjectCooldownHours;
+      const n = raw == null ? Number.NaN : Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : 6;
+    })(),
   };
 }
 

@@ -2,6 +2,12 @@
 
 All notable changes to `pi-extension-sqlite-history` are documented in this file.
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **Session-start briefing injection.** A trajectory briefing is now injected automatically at the start of a session (first user-initiated run only), so the first prompt does not have to re-establish context. This replaces what a hosted memory extension's `before_agent_start` hook used to do, but runs entirely locally: the window is assembled from `history.db` and one completion runs against the session's own model. Guarded by a minimum window size (`trajectoryInjectMinSessions`, default 2), a per-directory cooldown (`trajectoryInjectCooldownHours`, default 6, persisted to `trajectory-inject.json` beside the database since each `pi` invocation is a separate process), and fail-open error handling. Disable with `trajectoryInject: false`, `PI_HISTORY_TRAJECTORY_INJECT=0`, or the master switch `PI_HISTORY_TRAJECTORY=0`.
+- A TUI renderer for the injected briefing (`history-trajectory` custom-message type).
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

@@ -1,6 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { DatabaseSync } from "node:sqlite";
+import { Box, Text } from "@earendil-works/pi-tui";
+import { dirname, join } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
 import { Type } from "typebox";
 import { ensureSchema, openDb, resolveDbPath, resolveSessionsDir } from "./db.ts";
 import { embedPendingTurns } from "./embeddings.ts";
@@ -170,6 +173,114 @@ export default function (pi: ExtensionAPI) {
     } catch {
       // fail open
     }
+  });
+
+
+  // ---------------------------------------------------------------------------
+  // Session-start injection
+  //
+  // Replaces what the memory extension's `before_agent_start` hook used to do: brief the
+  // session on what the developer has been working on, so the first prompt does not have to
+  // re-establish context. Everything is local — the window is assembled from history.db and
+  // one completion runs against the session's own model.
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Last injection time per project. Persisted to a small JSON file because each `pi`
+   * invocation is a separate process: an in-memory map would only dedupe within one session,
+   * which `injectedThisSession` already covers. The cooldown exists to stop a burst of new
+   * windows in the same directory from each paying for a synthesis call.
+   */
+  const injectStateFile = join(dirname(dbPath), "trajectory-inject.json");
+  let lastInjectByProject = new Map<string, number>();
+  try {
+    const raw = JSON.parse(readFileSync(injectStateFile, "utf8"));
+    if (raw && typeof raw === "object") {
+      lastInjectByProject = new Map(
+        Object.entries(raw as Record<string, unknown>).filter(([, v]) => typeof v === "number") as [string, number][],
+      );
+    }
+  } catch {
+    // Missing or unreadable state simply means no cooldown yet.
+  }
+  let injectedThisSession = false;
+
+  function recordInjection(project: string): void {
+    lastInjectByProject.set(project, Date.now());
+    // Bound the file: cooldowns expire well before this many projects accumulate.
+    if (lastInjectByProject.size > 200) {
+      const cutoff = Date.now() - 30 * 86_400_000;
+      for (const [k, v] of lastInjectByProject) if (v < cutoff) lastInjectByProject.delete(k);
+    }
+    try {
+      writeFileSync(injectStateFile, JSON.stringify(Object.fromEntries(lastInjectByProject)), { mode: 0o600 });
+    } catch {
+      // Cooldown is an optimisation; failing to persist it must not break the session.
+    }
+  }
+
+  /** Only inject on the first run of a session, not on every turn or on custom-message runs. */
+  pi.on("before_agent_start", async (event, ctx) => {
+    try {
+      if (!trajectoryCfg.enabled || !trajectoryCfg.injectOnSessionStart) return;
+      if (injectedThisSession) return;
+      if (event.messageType === "custom") return;
+
+      const project = (() => {
+        try {
+          return ctx.sessionManager.getCwd() ?? "";
+        } catch {
+          return "";
+        }
+      })();
+
+      // Cooldown: a burst of short sessions in the same project should not each pay for a
+      // synthesis call. The window barely changes between them.
+      const now = Date.now();
+      const last = lastInjectByProject.get(project);
+      if (last != null && now - last < trajectoryCfg.injectCooldownHours * 3_600_000) {
+        injectedThisSession = true;
+        return;
+      }
+
+      const win = buildActivityWindow(getDb(), {
+        ...trajectoryCfg.window,
+        excludeSessionId: ctx.sessionManager.getSessionId?.() ?? undefined,
+      });
+
+      // Nothing worth saying yet (fresh install, or a quiet stretch).
+      if (win.sessionCount < trajectoryCfg.injectMinSessions || !win.text.trim()) {
+        injectedThisSession = true;
+        return;
+      }
+
+      const text = await synthesizeTrajectory(ctx, win.text, {
+        instructions: trajectoryCfg.customInstructions,
+        promptTemplate: trajectoryCfg.promptTemplate,
+      });
+
+      recordInjection(project);
+      injectedThisSession = true;
+
+      return {
+        message: {
+          customType: "history-trajectory",
+          content: text,
+          display: true,
+        },
+      };
+    } catch {
+      // Never block a session on briefing failure; fall through to the normal prompt.
+      injectedThisSession = true;
+      return;
+    }
+  });
+
+  pi.registerMessageRenderer("history-trajectory", (message, _options, theme) => {
+    const header = theme.fg("accent", theme.bold("Working Trajectory (local history)"));
+    const box = new Box(1, 1, (t: string) => theme.bg("customMessageBg", t));
+    box.addChild(new Text(`${header}\n${String(message.content)}`, 0, 0));
+    return box;
   });
 
   pi.on("tool_execution_end", async (event) => {

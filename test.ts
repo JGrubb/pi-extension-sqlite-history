@@ -356,6 +356,52 @@ test("trajectory window tiers sessions by recency and excludes boilerplate-only 
   }
 });
 
+test("session-start injection is configurable and off-switchable", () => {
+  const prev = { ...process.env };
+  try {
+    for (const k of [
+      "PI_HISTORY_TRAJECTORY",
+      "PI_HISTORY_TRAJECTORY_OFF",
+      "PI_HISTORY_TRAJECTORY_INJECT",
+      "PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS",
+      "PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS",
+    ]) {
+      delete process.env[k];
+    }
+
+    // On by default: losing the session-start briefing silently would be a regression.
+    const d = resolveTrajectoryConfig();
+    assert.equal(d.injectOnSessionStart, true, "injection on by default");
+    assert.equal(d.injectMinSessions, 2, "default minimum window size");
+    assert.equal(d.injectCooldownHours, 6, "default cooldown");
+
+    process.env.PI_HISTORY_TRAJECTORY_INJECT = "0";
+    assert.equal(resolveTrajectoryConfig().injectOnSessionStart, false, "inject can be turned off alone");
+
+    process.env.PI_HISTORY_TRAJECTORY_INJECT = "false";
+    assert.equal(resolveTrajectoryConfig().injectOnSessionStart, false, "false is accepted");
+
+    delete process.env.PI_HISTORY_TRAJECTORY_INJECT;
+    process.env.PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS = "5";
+    process.env.PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS = "0";
+    const t = resolveTrajectoryConfig();
+    assert.equal(t.injectMinSessions, 5, "min sessions override");
+    assert.equal(t.injectCooldownHours, 0, "cooldown 0 disables the cooldown");
+
+    // A junk cooldown falls back to the default rather than producing NaN hours.
+    process.env.PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS = "banana";
+    assert.equal(resolveTrajectoryConfig().injectCooldownHours, 6, "invalid cooldown falls back");
+
+    // The master switch still wins over the injection-specific setting.
+    process.env.PI_HISTORY_TRAJECTORY = "0";
+    const off = resolveTrajectoryConfig();
+    assert.equal(off.enabled, false, "master switch off");
+    assert.equal(off.injectOnSessionStart, true, "flag value itself unchanged; enabled gate governs");
+  } finally {
+    process.env = prev;
+  }
+});
+
 test("trajectory config is opt-out via env and settings", () => {
   const prev = { ...process.env };
   try {

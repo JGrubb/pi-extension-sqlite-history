@@ -147,7 +147,10 @@ Optional settings in `~/.pi/agent/settings.json`:
     "trajectoryTier1Hours": 24,
     "trajectoryTier2Days": 5,
     "trajectoryTier3Days": 21,
-    "trajectoryPromptTemplate": "default"
+    "trajectoryPromptTemplate": "default",
+    "trajectoryInject": true,
+    "trajectoryInjectMinSessions": 2,
+    "trajectoryInjectCooldownHours": 6
   }
 }
 ```
@@ -173,6 +176,9 @@ Or via environment variables:
 | `PI_HISTORY_TRAJECTORY_TIER3_DAYS` | `21` | Tier 3 (background arc) horizon in days |
 | `PI_HISTORY_TRAJECTORY_PROMPT` | preset name or full template | Override the trajectory prompt template. Presets: `default` (short, ~450 words: arc / theme / anchors), `elaborate` (long-form with an explicit open-edges section), `minimal` (the plain "what's the theme" question). A value that is not a preset name is treated as a literal template; all presets support `{{CUSTOM_INSTRUCTIONS}}`. |
 | `PI_HISTORY_TRAJECTORY_INSTRUCTIONS` | — | Extra lens instructions appended to the prompt |
+| `PI_HISTORY_TRAJECTORY_INJECT` | `1` | Set to `0`/`false` to stop injecting a briefing at session start (tools still work) |
+| `PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS` | `2` | Minimum sessions in the window before a briefing is worth injecting |
+| `PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS` | `6` | Hours before re-injecting in the same directory; `0` injects every session |
 | `PI_HISTORY_HARNESS` | `orca` | Comma-separated bundled harness profiles for boilerplate detection; `none` drops all harness-specific rules |
 | `PI_HISTORY_BOILERPLATE_PREFIXES` | — | Comma-separated raw prefix additions |
 | `PI_HISTORY_BOILERPLATE_INFIXES` | — | Comma-separated raw substring additions |
@@ -189,6 +195,17 @@ Two tools, two different questions:
 | `history_handoff` | "Where did we leave off on X, and what's still open?" | Topic | Short resumption brief |
 
 Both build their evidence deterministically with SQL — no background summarization pass, nothing compressed or pre-interpreted — and make exactly one model call to synthesize, against the model already selected. `raw_only=true` skips the call on either.
+
+### Session-start injection
+
+A trajectory briefing is injected automatically at the start of a session, so the first prompt does not have to re-establish context. This mirrors what a hosted memory extension did previously and is on by default.
+
+Guards, so it does not become noise or cost:
+
+- **First run only.** Injection happens once per session, on the first user-initiated run.
+- **Minimum window.** Skipped unless the window holds at least `injectMinSessions` sessions (default 2), so a fresh install or a quiet stretch says nothing.
+- **Cooldown.** After injecting in a directory, it will not inject again there for `injectCooldownHours` (default 6). The state is persisted to `trajectory-inject.json` beside the database, because each `pi` invocation is a separate process. Set to `0` to inject on every new session.
+- **Fail open.** Any error in window assembly or synthesis is swallowed; the session proceeds normally, unbriefed.
 
 **Trajectory** mirrors the tiering of the memory-service lens (24h full detail / 5d rollups / 21d arc).
 
