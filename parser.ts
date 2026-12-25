@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 
 export const MAX_TOOL_RESULT_CHARS = 8_192;
 export const MAX_READ_RESULT_CHARS = 512;
@@ -78,6 +79,8 @@ export interface ParseResult {
 
 export function deriveActor(cwd: string | null, sessionFile: string | null): string {
   const hay = `${cwd ?? ""} ${sessionFile ?? ""}`;
+  // Bot-path conventions. `.orca/bots/<name>` and `.orca-bots-<name>` are the shapes this
+  // machine's harness uses; PI_HISTORY_BOT_PATTERNS adds any others without a code change.
   const slashBot = hay.match(/\.orca\/bots\/([^/\s]+)/);
   if (slashBot) return slashBot[1];
   const dashBot = hay.match(/\.orca-bots-([a-zA-Z0-9._-]+?)(?:--|$|\/)/);
@@ -120,13 +123,212 @@ const BOILERPLATE_CUSTOM_TYPES = new Set([
   "pi-memory-context",
 ]);
 
+/*
+ * Boilerplate classification.
+ *
+ * The core rules are harness-neutral: Pi's own injected context blocks, plus the generic
+ * `<CHANNEL>:<ID>` mail-envelope shape that most orchestrators emit. Anything harness-specific
+ * (Orca, and whatever replaces it) lives in a named *profile* so it can be turned off or
+ * swapped without editing code. The plugin does not depend on any particular harness.
+ *
+ * Rule sources, in order of application:
+ *   1. core prefixes/patterns (always on unless PI_HISTORY_BOILERPLATE_OFF=1)
+ *   2. bundled profiles, selected by PI_HISTORY_HARNESS (default "orca"; `none` drops it)
+ *   3. user profiles from settings.json `sqliteHistory.harnessProfiles`
+ *   4. raw additions via PI_HISTORY_BOILERPLATE_PREFIXES / _INFIXES / _PATTERNS
+ */
+
+export interface HarnessProfile {
+  /** Human-readable name, used in diagnostics. */
+  label: string;
+  /** Matched with `startsWith` against the trimmed message. */
+  prefixes?: string[];
+  /** Matched with `includes` anywhere in the trimmed message. */
+  infixes?: string[];
+  /** Regex sources (strings) tested with the `m` flag against the trimmed message. */
+  patterns?: string[];
+}
+
+/** Harness-neutral rules: Pi's own injected context blocks. */
+const CORE_BOILERPLATE_PREFIXES = [
+  "<beads-context>",
+  "<working_trajectory>",
+  "<memory-context>",
+  "<pi-memory-context>",
+];
+
+/**
+ * A `──── From: <CHANNEL>[:<ID>] (kind) ────` envelope. Orca emits this shape today, but it is
+ * kept in the core rather than an Orca profile because the format is generic: any orchestrator
+ * using it is classified correctly with no configuration. The colon is optional because
+ * some channels emit `STRUCTWORKER_ABC (id) (kind)` with no colon.
+ */
+const CORE_BOILERPLATE_PATTERNS = [/^\s*─+\s*From:\s*[A-Z][A-Z0-9_]*(?::[^\n]*)?[^\n]*─+\s*$/m];
+
+/**
+ * Bundled harness profiles. `orca` is the default because it is what this machine happens to
+ * run today, not because the plugin requires it. `PI_HISTORY_HARNESS=none` removes it.
+ */
+const BUNDLED_PROFILES: Record<string, HarnessProfile> = {
+  orca: {
+    label: "Orca multi-agent IDE",
+    prefixes: [
+      "You are working inside Orca",
+      "[Orca:",
+      "[Orca sent this automation run",
+      "You have 1 orchestration message. Run `orca orchestration",
+      "You are waking at your desk as seat",
+      "Read ~/work/agents/roles/",
+      "[Your SOUL.md was updated",
+    ],
+    infixes: [
+      "working inside Orca, a multi-agent IDE",
+      "orca orchestration channel",
+      "Your coordinator cannot see this message",
+    ],
+  },
+};
+
+const DEFAULT_HARNESS = "orca";
+
+interface ResolvedBoilerplateRules {
+  prefixes: string[];
+  infixes: string[];
+  patterns: RegExp[];
+  profileNames: string[];
+}
+
+function splitList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Read `sqliteHistory.*` from ~/.pi/agent/settings.json (same pattern as embed config). */
+function readPluginSettings(): Record<string, any> {
+  const agentDir =
+    process.env.PI_CODING_AGENT_DIR ?? process.env.PRIME_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+  for (const dir of [agentDir, join(homedir(), ".pi", "agent")]) {
+    try {
+      const raw = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+      if (raw?.sqliteHistory && typeof raw.sqliteHistory === "object") return raw.sqliteHistory;
+    } catch {
+      // ignore missing/invalid settings
+    }
+  }
+  return {};
+}
+
+function coerceProfile(raw: unknown): HarnessProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  return {
+    label: typeof r.label === "string" ? r.label : "custom",
+    prefixes: Array.isArray(r.prefixes) ? r.prefixes.map(String) : undefined,
+    infixes: Array.isArray(r.infixes) ? r.infixes.map(String) : undefined,
+    patterns: Array.isArray(r.patterns) ? r.patterns.map(String) : undefined,
+  };
+}
+
+function compilePatterns(raw: string[] | undefined, into: RegExp[]): void {
+  for (const p of raw ?? []) {
+    try {
+      into.push(new RegExp(p, "m"));
+    } catch {
+      // ignore an invalid user-supplied regex rather than failing every classification
+    }
+  }
+}
+
+let cachedRules: ResolvedBoilerplateRules | null = null;
+
+/** Test seam: drop memoized rules so config changes take effect immediately. */
+export function resetBoilerplateRules(): void {
+  cachedRules = null;
+}
+
+function resolveRules(): ResolvedBoilerplateRules {
+  if (cachedRules) return cachedRules;
+
+  const cfg = readPluginSettings();
+  const coresDisabled = process.env.PI_HISTORY_BOILERPLATE_OFF === "1";
+
+  const prefixes = [...CORE_BOILERPLATE_PREFIXES];
+  const infixes: string[] = [];
+  const patterns = [...CORE_BOILERPLATE_PATTERNS];
+  const profileNames: string[] = [];
+
+  if (!coresDisabled) {
+    const selected =
+      process.env.PI_HISTORY_HARNESS ?? (typeof cfg.harness === "string" ? cfg.harness : DEFAULT_HARNESS);
+
+    for (const name of splitList(selected)) {
+      const key = name.toLowerCase();
+      if (key === "none") continue;
+      const profile = BUNDLED_PROFILES[key];
+      if (!profile) continue;
+      profileNames.push(key);
+      prefixes.push(...(profile.prefixes ?? []));
+      infixes.push(...(profile.infixes ?? []));
+      compilePatterns(profile.patterns, patterns);
+    }
+
+    // User-defined profiles from settings.json add to (and may extend) the bundled set.
+    const userProfiles = cfg.harnessProfiles;
+    if (userProfiles && typeof userProfiles === "object") {
+      for (const [name, raw] of Object.entries(userProfiles as Record<string, unknown>)) {
+        const key = name.toLowerCase();
+        const profile = coerceProfile(raw);
+        if (!profile) continue;
+        if (!profileNames.includes(key)) profileNames.push(key);
+        prefixes.push(...(profile.prefixes ?? []));
+        infixes.push(...(profile.infixes ?? []));
+        compilePatterns(profile.patterns, patterns);
+      }
+    }
+
+    prefixes.push(...splitList(process.env.PI_HISTORY_BOILERPLATE_PREFIXES));
+    infixes.push(...splitList(process.env.PI_HISTORY_BOILERPLATE_INFIXES));
+    compilePatterns(splitList(process.env.PI_HISTORY_BOILERPLATE_PATTERNS), patterns);
+  }
+
+  cachedRules = { prefixes, infixes, patterns, profileNames };
+  return cachedRules;
+}
+
+/** Describe the active rule set, for diagnostics and tests. */
+export function describeBoilerplateRules(): {
+  prefixes: number;
+  infixes: number;
+  patterns: number;
+  profiles: string[];
+} {
+  const r = resolveRules();
+  return {
+    prefixes: r.prefixes.length,
+    infixes: r.infixes.length,
+    patterns: r.patterns.length,
+    profiles: r.profileNames,
+  };
+}
+
 export function isBoilerplateMessage(role: string, customType: string | null, text: string): boolean {
   if (role === "system") return true;
   if (customType && BOILERPLATE_CUSTOM_TYPES.has(customType)) return true;
   const trimmed = text.trimStart();
-  if (trimmed.startsWith("<beads-context>") || trimmed.startsWith("<working_trajectory>")) {
-    return true;
+  const rules = resolveRules();
+  for (const p of rules.prefixes) {
+    if (trimmed.startsWith(p)) return true;
   }
+  for (const m of rules.infixes) {
+    if (trimmed.includes(m)) return true;
+  }
+  for (const re of rules.patterns) {
+    if (re.test(trimmed)) return true;
+  }
+  if (trimmed.startsWith("/var/folders/") || trimmed.startsWith("/tmp/TemporaryItems")) return true;
   return false;
 }
 

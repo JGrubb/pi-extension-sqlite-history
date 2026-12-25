@@ -12,8 +12,11 @@ import {
   registerEmbedProvider,
 } from "./embeddings.ts";
 import { syncAllSessionFiles, upsertParsedSession } from "./ingest.ts";
-import { parseEntries } from "./parser.ts";
+import { describeBoilerplateRules, isBoilerplateMessage, parseEntries, resetBoilerplateRules } from "./parser.ts";
 import { getHistoryStats, getSessionSlice, hybridSearchHistory, runReadOnlySql, searchHistory } from "./search.ts";
+import { buildActivityWindow, resolveTrajectoryConfig } from "./trajectory.ts";
+import { digTopic, formatDig } from "./dig.ts";
+import { DEFAULT_TRAJECTORY_PROMPT, ELABORATE_TRAJECTORY_PROMPT, resolveTrajectoryPrompt, TRAJECTORY_PROMPT_PRESETS } from "./synthesize.ts";
 
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), "pi-sqlite-history-test-"));
@@ -266,5 +269,325 @@ test("turn embedding doc collection, l2Normalize, blob roundtrip, and fail-open 
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("harness boilerplate detection covers Orca preambles but not human prompts", () => {
+  const boilerplate = [
+    "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.",
+    "[Orca: your other chats active in the last 48 h, newest first",
+    "[Orca sent this automation run. No person sent a new message",
+    "You have 1 orchestration message. Run `orca orchestration channel",
+    "You are waking at your desk as seat 'monk'. Read ~/work/agents/roles/chief-of-staff.md",
+    "──── From: ORCA:ITEMS (orca:items) (status) ────\nSubject: You have mail",
+    "[Your SOUL.md was updated; this replaces your earlier standing orders]",
+    "<beads-context>\n[bd prime] If this output is truncated by your host",
+    "<working_trajectory>\nAuto-synthesized multi-horizon briefing",
+    "──── From: RUN:RUN_4BD46D4B0D43 (run:run_4bd46d4b0d43) (status) ────\nSubject: Re: Question",
+    "──── From: DISPATCH:CTX_61D7BE945A90 (dispatch:ctx_61d7be945a90) (question) ────\nSubject: Q",
+    "──── From: STRUCTWORKER_FB289284 (structworker_fb289284) (worker_done) ────",
+  ];
+  const human = [
+    "ok, i need your help figuring out how to offer web search via liteLLM",
+    "let's punt on the last Q, just try it out side by side please",
+    "yes to a, then do b after so we can see side by side",
+    "what version of beads are we on, and how far behind?",
+  ];
+  for (const t of boilerplate) {
+    assert.equal(isBoilerplateMessage("user", null, t), true, `expected boilerplate: ${t.slice(0, 40)}`);
+  }
+  for (const t of human) {
+    assert.equal(isBoilerplateMessage("user", null, t), false, `expected human: ${t.slice(0, 40)}`);
+  }
+  assert.equal(isBoilerplateMessage("system", null, "anything"), true);
+});
+
+test("trajectory window tiers sessions by recency and excludes boilerplate-only sessions", () => {
+  const dir = makeTempDir();
+  try {
+    const db = openDb(join(dir, "history.db"));
+    ensureSchema(db);
+
+    const now = Date.now();
+    const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
+    const HOUR = 3600_000;
+
+    const mkSession = (id: string, updatedMsAgo: number) =>
+      db
+        .prepare(
+          `INSERT INTO sessions (id, project, cwd, actor, name, started_at, updated_at, turn_count, message_count, tool_call_count)
+           VALUES (?, 'work', '/home/dev/work', 'human', ?, ?, ?, 1, 1, 0)`,
+        )
+        .run(id, `sess-${id}`, iso(updatedMsAgo + HOUR), iso(updatedMsAgo));
+
+    const mkUserMsg = (sid: string, text: string, isBoiler: number) =>
+      db
+        .prepare(
+          `INSERT INTO messages (session_id, entry_id, seq, turn_index, entry_type, role, is_boilerplate, text_content, fts_body, timestamp)
+           VALUES (?, ?, 1, 1, 'message', 'user', ?, ?, '', ?)`,
+        )
+        .run(sid, `${sid}-e1`, isBoiler, text, iso(HOUR));
+
+    mkSession("s-tier1", 2 * HOUR);
+    mkUserMsg("s-tier1", "help me debug the token broker exchange flow please", 0);
+
+    mkSession("s-tier2", 3 * 24 * HOUR);
+    mkUserMsg("s-tier2", "add staging models for the litellm spend logs table", 0);
+
+    mkSession("s-tier3", 14 * 24 * HOUR);
+    mkUserMsg("s-tier3", "audit the valhalla cassandra storage accounting", 0);
+
+    mkSession("s-boiler", 1 * HOUR);
+    mkUserMsg("s-boiler", "You are working inside Orca, a multi-agent IDE. dispatched worker", 1);
+
+    const win = buildActivityWindow(db, { tier1_hours: 24, tier2_days: 5, tier3_days: 21 });
+
+    assert.equal(win.tierCounts.tier1, 1, "tier1 should hold the 2h session");
+    assert.equal(win.tierCounts.tier2, 1, "tier2 should hold the 3d session");
+    assert.equal(win.tierCounts.tier3, 1, "tier3 should hold the 14d session");
+    assert.ok(win.text.includes("token broker exchange flow"), "tier1 prompt text present");
+    assert.ok(win.text.includes("litellm spend logs"), "tier2 prompt text present");
+    assert.ok(!win.text.includes("working inside Orca"), "boilerplate-only session excluded");
+    assert.equal(win.sessionCount, 4, "boilerplate session still counted as scanned but emitted nothing");
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("trajectory config is opt-out via env and settings", () => {
+  const prev = { ...process.env };
+  try {
+    delete process.env.PI_HISTORY_TRAJECTORY;
+    delete process.env.PI_HISTORY_TRAJECTORY_OFF;
+    delete process.env.PI_HISTORY_TRAJECTORY_TIER1_HOURS;
+
+    assert.equal(resolveTrajectoryConfig().enabled, true, "default enabled");
+
+    process.env.PI_HISTORY_TRAJECTORY = "0";
+    assert.equal(resolveTrajectoryConfig().enabled, false, "PI_HISTORY_TRAJECTORY=0 disables");
+
+    process.env.PI_HISTORY_TRAJECTORY = "1";
+    process.env.PI_HISTORY_TRAJECTORY_OFF = "1";
+    assert.equal(resolveTrajectoryConfig().enabled, false, "kill switch disables");
+    delete process.env.PI_HISTORY_TRAJECTORY_OFF;
+
+    process.env.PI_HISTORY_TRAJECTORY_TIER1_HOURS = "48";
+    assert.equal(resolveTrajectoryConfig().window.tier1_hours, 48, "env overrides tier1");
+  } finally {
+    process.env = prev;
+  }
+});
+
+test("boilerplate rules are pluggable: Orca can be dropped and custom profiles added", () => {
+  const prev = { ...process.env };
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-history-settings-"));
+  try {
+    const orcaDispatch = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.";
+    const mailEnvelope = "──── From: RUN:RUN_4BD46D4B0D43 (run:run_4bd46d4b0d43) (status) ────\nSubject: Re: Q";
+    const beadsContext = "<beads-context>\n[bd prime] If this output is truncated";
+    const humanTurn = "help me figure out how to offer web search via liteLLM";
+
+    // 1. Default: the Orca profile is active.
+    delete process.env.PI_HISTORY_HARNESS;
+    delete process.env.PI_HISTORY_BOILERPLATE_OFF;
+    delete process.env.PI_HISTORY_BOILERPLATE_PREFIXES;
+    delete process.env.PI_HISTORY_BOILERPLATE_INFIXES;
+    delete process.env.PI_HISTORY_BOILERPLATE_PATTERNS;
+    delete process.env.PI_CODING_AGENT_DIR;
+    resetBoilerplateRules();
+    assert.equal(isBoilerplateMessage("user", null, orcaDispatch), true, "orca profile on by default");
+    assert.ok(describeBoilerplateRules().profiles.includes("orca"));
+
+    // 2. PI_HISTORY_HARNESS=none drops every harness-specific rule.
+    process.env.PI_HISTORY_HARNESS = "none";
+    resetBoilerplateRules();
+    assert.equal(isBoilerplateMessage("user", null, orcaDispatch), false, "orca rules gone with harness=none");
+    assert.equal(describeBoilerplateRules().profiles.length, 0, "no profiles active");
+
+    // 3. Harness-neutral rules survive with the harness turned off: Pi's own context
+    //    blocks and the generic `──── From: <CHANNEL>:<ID>` envelope shape.
+    assert.equal(isBoilerplateMessage("user", null, beadsContext), true, "core context block still detected");
+    assert.equal(isBoilerplateMessage("user", null, mailEnvelope), true, "generic envelope still detected");
+    assert.equal(isBoilerplateMessage("user", null, humanTurn), false, "human turn never flagged");
+
+    // 4. A user-defined profile from settings.json works without touching code.
+    writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({
+        sqliteHistory: {
+          harness: "none",
+          harnessProfiles: {
+            acme: {
+              label: "Acme Orchestrator",
+              prefixes: ["[ACME-DISPATCH]"],
+              infixes: ["acme coordinator cannot see"],
+              patterns: ["^\\[ACME-[A-Z]+\\]"],
+            },
+          },
+        },
+      }),
+    );
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.PI_HISTORY_HARNESS = "none";
+    resetBoilerplateRules();
+    assert.equal(isBoilerplateMessage("user", null, "[ACME-DISPATCH] task 42"), true, "custom prefix works");
+    assert.equal(isBoilerplateMessage("user", null, "note: acme coordinator cannot see this"), true, "custom infix works");
+    assert.equal(isBoilerplateMessage("user", null, "[ACME-TASK] do the thing"), true, "custom regex works");
+    assert.equal(isBoilerplateMessage("user", null, orcaDispatch), false, "orca still off");
+    assert.ok(describeBoilerplateRules().profiles.includes("acme"), "custom profile reported");
+
+    // 5. Raw env additions layer on top of any profile selection.
+    process.env.PI_HISTORY_BOILERPLATE_PREFIXES = "[ZZZ-HEADER],;RAW-ONLY-PREFIX";
+    process.env.PI_HISTORY_BOILERPLATE_PATTERNS = "^~~~ raw envelope";
+    resetBoilerplateRules();
+    assert.equal(isBoilerplateMessage("user", null, "[ZZZ-HEADER] hi"), true, "env prefix works (and blank entries ignored)");
+    assert.equal(isBoilerplateMessage("user", null, "~~~ raw envelope body"), true, "env regex works");
+
+    // 6. An invalid user regex is ignored rather than breaking classification.
+    process.env.PI_HISTORY_BOILERPLATE_PATTERNS = "([unclosed";
+    resetBoilerplateRules();
+    assert.equal(isBoilerplateMessage("user", null, humanTurn), false, "invalid regex does not throw or over-match");
+
+    // 7. Kill switch removes everything beyond the core, including env additions.
+    process.env.PI_HISTORY_BOILERPLATE_OFF = "1";
+    resetBoilerplateRules();
+    assert.equal(isBoilerplateMessage("user", null, "[ZZZ-HEADER] hi"), false, "kill switch drops env prefixes");
+    assert.equal(isBoilerplateMessage("user", null, beadsContext), true, "core still active under kill switch");
+  } finally {
+    process.env = prev;
+    resetBoilerplateRules();
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("topic dig gathers evidence across channels, ordered newest-first, and skips boilerplate", () => {
+  const dir = makeTempDir();
+  try {
+    const db = openDb(join(dir, "history.db"));
+    ensureSchema(db);
+    const now = Date.now();
+    const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
+    const DAY = 86_400_000;
+
+    const mkSession = (id: string, updatedMsAgo: number, actor = "human") =>
+      db
+        .prepare(
+          `INSERT INTO sessions (id, project, cwd, actor, name, started_at, updated_at, turn_count, message_count, tool_call_count)
+           VALUES (?, 'work', '/Users/dev/work', ?, ?, ?, ?, 5, 5, 1)`,
+        )
+        .run(id, actor, `sess ${id}`, iso(updatedMsAgo + DAY), iso(updatedMsAgo));
+
+    const mkMsg = (sid: string, turn: number, text: string, msAgo: number, boiler = 0, role = "user") =>
+      db
+        .prepare(
+          `INSERT INTO messages (session_id, entry_id, seq, turn_index, entry_type, role, is_boilerplate, text_content, fts_body, timestamp)
+           VALUES (?, ?, ?, ?, 'message', ?, ?, ?, ?, ?)`,
+        )
+        .run(sid, `${sid}-t${turn}`, turn, turn, role, boiler, text, text, iso(msAgo));
+
+    const mkTool = (sid: string, turn: number, cmd: string, path: string | null, msAgo: number) =>
+      db
+        .prepare(
+          `INSERT INTO tool_calls (session_id, assistant_entry_id, turn_index, tool_call_id, tool_name, args_json, target_path, command, result_text, result_chars, result_truncated, is_error, timestamp)
+           VALUES (?, ?, ?, ?, 'bash', '{}', ?, ?, '', 0, 0, 0, ?)`,
+        )
+        .run(sid, `${sid}-t${turn}`, turn, `${sid}-tc${turn}`, path, cmd, iso(msAgo));
+
+    // A Valhalla-GC thread: two sessions, oldest 40d ago, newest 3d ago.
+    mkSession("s-old", 40 * DAY);
+    mkMsg("s-old", 1, "Let's look at Valhalla garbage collection and why it only runs manually", 40 * DAY);
+    mkTool("s-old", 2, "cat ~/work/codex/platform/valhalla-garbage-collection.md", "/Users/dev/work/codex/platform/valhalla-garbage-collection.md", 40 * DAY);
+
+    mkSession("s-new", 3 * DAY);
+    mkMsg("s-new", 1, "where did we leave the Valhalla garbage collection spike?", 3 * DAY);
+    mkMsg("s-new", 2, "FIN-701 is the continuous GC spike, FIN-702 picks PAS candidates", 3 * DAY);
+
+    // Boilerplate that mentions the topic must not appear in the dig.
+    mkMsg("s-new", 3, "You are working inside Orca: valhalla garbage collection dispatched worker", 2 * DAY, 1);
+
+    // A bot session that mentions the topic is excluded by default.
+    mkSession("s-bot", 1 * DAY, "shepherd");
+    mkMsg("s-bot", 1, "valhalla garbage collection automated patrol report", 1 * DAY);
+
+    // An unrelated session must not leak in.
+    mkSession("s-other", 1 * DAY);
+    mkMsg("s-other", 1, "something entirely unrelated about dbt models", 1 * DAY);
+
+    const ev = digTopic(db, "valhalla garbage collection", { days: 180 });
+
+    // Sessions: both human Valhalla sessions, neither the bot nor the unrelated one.
+    const sids = ev.sessions.map((s) => s.id).sort();
+    assert.deepEqual(sids, ["s-new", "s-old"], `expected human valhalla sessions, got ${JSON.stringify(sids)}`);
+
+    // Timeline is newest-first and excludes the boilerplate row. The fixture yields three
+    // FTS-matching messages: two human ones (different sessions) plus one boilerplate row
+    // that must be filtered out. The "FIN-701 ..." line deliberately lacks any topic word,
+    // so it is not expected here — that line is covered by the anchors assertion below.
+    assert.equal(ev.timeline.length, 2, `expected 2 human excerpts, got ${ev.timeline.length}`);
+    for (let i = 1; i < ev.timeline.length; i++) {
+      const prev = ev.timeline[i - 1];
+      const cur = ev.timeline[i];
+      if (prev.date === "…" || cur.date === "…") continue;
+      assert.ok(prev.date >= cur.date, `timeline not newest-first: ${prev.date} then ${cur.date}`);
+    }
+    const joined = ev.timeline.map((t) => t.text).join("\n");
+    assert.ok(!joined.includes("working inside Orca"), "boilerplate excluded from timeline");
+
+    // Anchors picked up from the transcript text.
+    assert.ok(ev.related.includes("FIN-701"), "FIN-701 anchor extracted");
+    assert.ok(ev.related.includes("FIN-702"), "FIN-702 anchor extracted");
+
+    // Path channel found the codex doc.
+    assert.ok(ev.files.length >= 1, "path channel found the touched doc");
+
+    // Bot inclusion is opt-in.
+    const withBots = digTopic(db, "valhalla garbage collection", { days: 180, includeBots: true });
+    assert.ok(
+      withBots.sessions.some((s) => s.id === "s-bot"),
+      "includeBots surfaces the bot session",
+    );
+
+    // Rendered dig is markdown with the topic and the anchor list.
+    const md = formatDig("valhalla garbage collection", ev);
+    assert.ok(md.startsWith("# TOPIC DIG: valhalla garbage collection"));
+    assert.ok(md.includes("FIN-701"), "anchors rendered");
+
+    // A topic with no matches returns an empty-but-valid dig rather than throwing.
+    const none = digTopic(db, "zzz-nonexistent-topic-xyz", { days: 180 });
+    assert.equal(none.sessions.length, 0);
+    assert.equal(none.timeline.length, 0);
+    assert.ok(formatDig("zzz-nonexistent-topic-xyz", none).includes("# TOPIC DIG"));
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("trajectory prompt presets resolve by name and custom templates pass through", () => {
+  assert.ok(TRAJECTORY_PROMPT_PRESETS.default, "default preset exists");
+  assert.ok(TRAJECTORY_PROMPT_PRESETS.elaborate, "elaborate preset exists");
+  assert.ok(TRAJECTORY_PROMPT_PRESETS.minimal, "minimal preset exists");
+
+  assert.equal(resolveTrajectoryPrompt("elaborate"), ELABORATE_TRAJECTORY_PROMPT);
+  assert.equal(resolveTrajectoryPrompt("ELABORATE"), ELABORATE_TRAJECTORY_PROMPT, "name match is case-insensitive");
+  assert.equal(resolveTrajectoryPrompt(" default "), DEFAULT_TRAJECTORY_PROMPT, "surrounding whitespace tolerated");
+  assert.equal(resolveTrajectoryPrompt(undefined), undefined);
+
+  // A full template is not a preset name and must survive unchanged.
+  const custom = "Summarize tersely. {{CUSTOM_INSTRUCTIONS}}";
+  assert.equal(resolveTrajectoryPrompt(custom), custom);
+
+  // The tightened default is meaningfully shorter than the elaborate one it replaced.
+  assert.ok(
+    DEFAULT_TRAJECTORY_PROMPT.length < ELABORATE_TRAJECTORY_PROMPT.length * 0.75,
+    `default (${DEFAULT_TRAJECTORY_PROMPT.length}) should be well under elaborate (${ELABORATE_TRAJECTORY_PROMPT.length})`,
+  );
+
+  // Every preset must keep the custom-instructions hook, or per-user lens instructions break.
+  for (const [name, tpl] of Object.entries(TRAJECTORY_PROMPT_PRESETS)) {
+    assert.ok(tpl.includes("{{CUSTOM_INSTRUCTIONS}}"), `preset "${name}" lost {{CUSTOM_INSTRUCTIONS}}`);
   }
 });
