@@ -2,8 +2,6 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { DatabaseSync } from "node:sqlite";
 import { Box, Text } from "@earendil-works/pi-tui";
-import { dirname, join } from "node:path";
-import { readFileSync, writeFileSync } from "node:fs";
 import { Type } from "typebox";
 import { ensureSchema, openDb, resolveDbPath, resolveSessionsDir } from "./db.ts";
 import { embedPendingTurns } from "./embeddings.ts";
@@ -18,7 +16,13 @@ import {
   runReadOnlySql,
   type SearchHit,
 } from "./search.ts";
-import { buildActivityWindow, resolveTrajectoryConfig, type WindowConfig } from "./trajectory.ts";
+import {
+  branchAlreadyBriefed,
+  buildActivityWindow,
+  resolveTrajectoryConfig,
+  TRAJECTORY_MESSAGE_TYPE,
+  type WindowConfig,
+} from "./trajectory.ts";
 import { synthesizeTrajectory, DEFAULT_HANDOFF_PROMPT } from "./synthesize.ts";
 import { backfillBoilerplate } from "./backfill.ts";
 import { digTopic, formatDig, DEFAULT_DIG, type DigConfig } from "./dig.ts";
@@ -63,6 +67,8 @@ function formatHits(
 export default function (pi: ExtensionAPI) {
   const dbPath = resolveDbPath();
   const sessionsDir = resolveSessionsDir();
+  // Resolved before any handler so `session_start` can consult it; declared once here.
+  const trajectoryCfg = resolveTrajectoryConfig();
 
   let db: DatabaseSync | null = null;
   let bgTimer: ReturnType<typeof setTimeout> | null = null;
@@ -170,87 +176,32 @@ export default function (pi: ExtensionAPI) {
           // ignore background catch-up failure
         }
       }, 150);
-    } catch {
-      // fail open
+    } catch (err) {
+      // fail open, but say so — a silent failure here is indistinguishable from "nothing to say"
+      console.error(`[sqlite-history] session indexing failed: ${err}`);
     }
-  });
 
+    // Fetch phase: assemble the window and synthesize the briefing up front, so the inject
+    // hook is pure and the model call is off the first prompt's critical path.
+    pendingBriefing = null;
+    if (!trajectoryCfg.enabled || !trajectoryCfg.injectOnSessionStart) return;
 
-  // ---------------------------------------------------------------------------
-  // Session-start injection
-  //
-  // Replaces what the memory extension's `before_agent_start` hook used to do: brief the
-  // session on what the developer has been working on, so the first prompt does not have to
-  // re-establish context. Everything is local — the window is assembled from history.db and
-  // one completion runs against the session's own model.
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Last injection time per project. Persisted to a small JSON file because each `pi`
-   * invocation is a separate process: an in-memory map would only dedupe within one session,
-   * which `injectedThisSession` already covers. The cooldown exists to stop a burst of new
-   * windows in the same directory from each paying for a synthesis call.
-   */
-  const injectStateFile = join(dirname(dbPath), "trajectory-inject.json");
-  let lastInjectByProject = new Map<string, number>();
-  try {
-    const raw = JSON.parse(readFileSync(injectStateFile, "utf8"));
-    if (raw && typeof raw === "object") {
-      lastInjectByProject = new Map(
-        Object.entries(raw as Record<string, unknown>).filter(([, v]) => typeof v === "number") as [string, number][],
-      );
-    }
-  } catch {
-    // Missing or unreadable state simply means no cooldown yet.
-  }
-  let injectedThisSession = false;
-
-  function recordInjection(project: string): void {
-    lastInjectByProject.set(project, Date.now());
-    // Bound the file: cooldowns expire well before this many projects accumulate.
-    if (lastInjectByProject.size > 200) {
-      const cutoff = Date.now() - 30 * 86_400_000;
-      for (const [k, v] of lastInjectByProject) if (v < cutoff) lastInjectByProject.delete(k);
-    }
+    // Bots are excluded by default (`actor = 'human'` in buildActivityWindow), and a bot pane
+    // is not briefed about itself. Set includeBots in config to brief non-human actors too.
     try {
-      writeFileSync(injectStateFile, JSON.stringify(Object.fromEntries(lastInjectByProject)), { mode: 0o600 });
-    } catch {
-      // Cooldown is an optimisation; failing to persist it must not break the session.
-    }
-  }
-
-  /** Only inject on the first run of a session, not on every turn or on custom-message runs. */
-  pi.on("before_agent_start", async (event, ctx) => {
-    try {
-      if (!trajectoryCfg.enabled || !trajectoryCfg.injectOnSessionStart) return;
-      if (injectedThisSession) return;
-      if (event.messageType === "custom") return;
-
-      const project = (() => {
-        try {
-          return ctx.sessionManager.getCwd() ?? "";
-        } catch {
-          return "";
-        }
-      })();
-
-      // Cooldown: a burst of short sessions in the same project should not each pay for a
-      // synthesis call. The window barely changes between them.
-      const now = Date.now();
-      const last = lastInjectByProject.get(project);
-      if (last != null && now - last < trajectoryCfg.injectCooldownHours * 3_600_000) {
-        injectedThisSession = true;
-        return;
-      }
+      const sessionId = ctx.sessionManager.getSessionId?.() ?? undefined;
+      if (sessionId && alreadyBriefed(ctx)) return;
 
       const win = buildActivityWindow(getDb(), {
         ...trajectoryCfg.window,
-        excludeSessionId: ctx.sessionManager.getSessionId?.() ?? undefined,
+        excludeSessionId: sessionId,
       });
 
-      // Nothing worth saying yet (fresh install, or a quiet stretch).
       if (win.sessionCount < trajectoryCfg.injectMinSessions || !win.text.trim()) {
-        injectedThisSession = true;
+        console.error(
+          `[sqlite-history] trajectory briefing skipped: window has ${win.sessionCount} session(s) ` +
+            `(need ${trajectoryCfg.injectMinSessions}) and ${win.text.trim().length} chars of text`,
+        );
         return;
       }
 
@@ -258,25 +209,65 @@ export default function (pi: ExtensionAPI) {
         instructions: trajectoryCfg.customInstructions,
         promptTemplate: trajectoryCfg.promptTemplate,
       });
-
-      recordInjection(project);
-      injectedThisSession = true;
-
-      return {
-        message: {
-          customType: "history-trajectory",
-          content: text,
-          display: true,
-        },
-      };
-    } catch {
-      // Never block a session on briefing failure; fall through to the normal prompt.
-      injectedThisSession = true;
-      return;
+      pendingBriefing = text;
+      ctx.ui.notify(`Trajectory briefing ready (${win.sessionCount} sessions)`, "info");
+    } catch (err) {
+      // Never block a session on briefing failure, but report it rather than swallowing it.
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[sqlite-history] trajectory briefing failed: ${message}`);
+      ctx.ui.notify(`Trajectory briefing failed: ${message}`, "error");
     }
   });
 
-  pi.registerMessageRenderer("history-trajectory", (message, _options, theme) => {
+
+  // ---------------------------------------------------------------------------
+  // Session-start injection
+  //
+  // Mirrors the interaction shape of memory-service's client (pi-extension/index.ts):
+  //
+  //   session_start      -> build the window and synthesize -> stash in `pendingBriefing`
+  //   before_agent_start -> if (pendingBriefing) inject once; pendingBriefing = null
+  //
+  // Splitting fetch from inject keeps the model call off the first prompt's critical path and
+  // makes the inject step pure, so it cannot fail. Dedupe is DURABLE and per-session: the
+  // session branch itself records whether a briefing was injected, which survives resume,
+  // compaction, and process restart. An earlier revision used a 6-hour per-directory cooldown
+  // in a JSON file instead; that keyed the budget on the wrong thing (every pane in ~/work
+  // shared one slot), let bot panes perturb human accounting, and silently suppressed the
+  // feature whenever the timer had not elapsed. It is gone.
+  // ---------------------------------------------------------------------------
+
+  /** The synthesized briefing awaiting injection this session, or null. */
+  let pendingBriefing: string | null = null;
+
+  /**
+   * Has this session already received a briefing? The session branch is the record, so a
+   * resumed session does not pay twice and a fresh session always starts clean.
+   */
+  function alreadyBriefed(ctx: ExtensionContext): boolean {
+    try {
+      return branchAlreadyBriefed(ctx.sessionManager.getBranch());
+    } catch {
+      // If the branch is unreadable, prefer not to inject rather than risk a duplicate.
+      return true;
+    }
+  }
+
+  pi.on("before_agent_start", async (event) => {
+    if (event.messageType === "custom") return;
+    if (!pendingBriefing) return;
+    const content = pendingBriefing;
+    pendingBriefing = null; // inject once
+    return {
+      message: {
+        customType: TRAJECTORY_MESSAGE_TYPE,
+        content,
+        display: true,
+      },
+    };
+  });
+
+  pi.registerMessageRenderer(TRAJECTORY_MESSAGE_TYPE, (message, _options, theme) => {
     const header = theme.fg("accent", theme.bold("Working Trajectory (local history)"));
     const box = new Box(1, 1, (t: string) => theme.bg("customMessageBg", t));
     box.addChild(new Text(`${header}\n${String(message.content)}`, 0, 0));
@@ -414,8 +405,6 @@ export default function (pi: ExtensionAPI) {
   // ---------------------------------------------------------------------------
   // Trajectory (opt-out)
   // ---------------------------------------------------------------------------
-
-  const trajectoryCfg = resolveTrajectoryConfig();
 
   if (trajectoryCfg.enabled) {
     pi.registerTool({

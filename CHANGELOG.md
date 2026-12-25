@@ -2,6 +2,38 @@
 
 All notable changes to `pi-extension-sqlite-history` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Session-start briefing now fires reliably, and its failures are no longer invisible.**
+  The previous revision retrieved and synthesized the briefing inside `before_agent_start` and
+  deduped with a 6-hour **per-directory** cooldown persisted to `trajectory-inject.json`. That
+  keyed the budget on the wrong thing: every pane in the same directory shared one slot, so the
+  first session to inject silenced the rest for six hours (observed live — 10 injections across
+  a morning, then none for the session that needed one), and bot panes writing the shared state
+  file perturbed human accounting.
+
+  Retrieval and injection are now split, matching memory-service's client:
+  `session_start` builds the window and synthesizes; `before_agent_start` injects the stashed
+  result once. The inject hook is pure — `if (!pending) return` — so it cannot fail, and the
+  model call is off the first prompt's critical path.
+
+  Dedupe is now **durable and per-session**: the session branch records whether a briefing was
+  injected (`getBranch().some(e => e.customType === "history-trajectory")`), which survives
+  resume, compaction, and process restart. This is what made the cooldown unnecessary; both the
+  cooldown and `trajectory-inject.json` are gone. `trajectoryInjectCooldownHours` /
+  `PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS` are removed.
+
+  Failures are reported instead of swallowed: a skipped window, a missing model, or a synthesis
+  error now log to stderr and raise a UI notification, rather than being indistinguishable from
+  "nothing to say". An unreadable branch reports as already-briefed, so a broken transcript can
+  never cause a double injection.
+
+### Notes
+- Bots remain excluded from the window by default via `actor = 'human'` (102 human sessions vs
+  628 including bots on the author's database), which is what keeps the single-player model
+  shareable without an opt-out flag.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

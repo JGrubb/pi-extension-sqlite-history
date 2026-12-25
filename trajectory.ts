@@ -46,8 +46,6 @@ export interface TrajectoryConfig {
   injectOnSessionStart: boolean;
   /** Skip injection until the window has at least this many sessions (0 = always inject). */
   injectMinSessions: number;
-  /** Suppress repeated injection within this many hours for the same project. */
-  injectCooldownHours: number;
 }
 
 export const DEFAULT_TRAJECTORY_ENABLED = true;
@@ -120,18 +118,15 @@ export function resolveTrajectoryConfig(): TrajectoryConfig {
     // Injection is ON by default because that is the behaviour it replaces: the memory
     // extension injected a briefing at session start, and losing that silently would be a
     // regression. It is gated by the same flags as everything else, plus a minimum window
-    // size and a cooldown so short or repeat sessions do not pay for a briefing.
+    // size. There is deliberately no cooldown: dedupe is per-session and durable (the session
+    // branch records whether a briefing was injected), so a second session in the same
+    // directory is a genuinely new context and should be briefed.
     injectOnSessionStart:
       envBool(process.env.PI_HISTORY_TRAJECTORY_INJECT) ?? cfg.trajectoryInject !== false,
     injectMinSessions:
       envInt(process.env.PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS) ??
       envInt(cfg.trajectoryInjectMinSessions) ??
       2,
-    injectCooldownHours: (() => {
-      const raw = process.env.PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS ?? cfg.trajectoryInjectCooldownHours;
-      const n = raw == null ? Number.NaN : Number(raw);
-      return Number.isFinite(n) && n >= 0 ? n : 6;
-    })(),
   };
 }
 
@@ -140,6 +135,29 @@ export const DEFAULT_WINDOW: WindowConfig = {
   tier2_days: 5,
   tier3_days: 21,
 };
+
+/**
+ * The custom message type used for an injected briefing. Also the marker the branch check
+ * looks for, so the two must stay in sync.
+ */
+export const TRAJECTORY_MESSAGE_TYPE = "history-trajectory";
+
+/**
+ * Has this session branch already received a briefing?
+ *
+ * The session transcript is the record, which makes dedupe durable: it survives resume,
+ * compaction, and process restart, and it is per-session rather than per-directory. That is
+ * what lets the injection path carry no cooldown or external state file. An unreadable branch
+ * reports `true` so a broken transcript can never cause a double injection.
+ */
+export function branchAlreadyBriefed(branch: unknown): boolean {
+  try {
+    if (!Array.isArray(branch)) return true;
+    return branch.some((e: any) => e?.customType === TRAJECTORY_MESSAGE_TYPE);
+  } catch {
+    return true;
+  }
+}
 
 export interface WindowResult {
   text: string;

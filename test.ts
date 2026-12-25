@@ -14,7 +14,12 @@ import {
 import { syncAllSessionFiles, upsertParsedSession } from "./ingest.ts";
 import { describeBoilerplateRules, isBoilerplateMessage, parseEntries, resetBoilerplateRules } from "./parser.ts";
 import { getHistoryStats, getSessionSlice, hybridSearchHistory, runReadOnlySql, searchHistory } from "./search.ts";
-import { buildActivityWindow, resolveTrajectoryConfig } from "./trajectory.ts";
+import {
+  branchAlreadyBriefed,
+  buildActivityWindow,
+  resolveTrajectoryConfig,
+  TRAJECTORY_MESSAGE_TYPE,
+} from "./trajectory.ts";
 import { digTopic, formatDig } from "./dig.ts";
 import { DEFAULT_TRAJECTORY_PROMPT, ELABORATE_TRAJECTORY_PROMPT, resolveTrajectoryPrompt, TRAJECTORY_PROMPT_PRESETS } from "./synthesize.ts";
 
@@ -364,7 +369,6 @@ test("session-start injection is configurable and off-switchable", () => {
       "PI_HISTORY_TRAJECTORY_OFF",
       "PI_HISTORY_TRAJECTORY_INJECT",
       "PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS",
-      "PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS",
     ]) {
       delete process.env[k];
     }
@@ -373,7 +377,6 @@ test("session-start injection is configurable and off-switchable", () => {
     const d = resolveTrajectoryConfig();
     assert.equal(d.injectOnSessionStart, true, "injection on by default");
     assert.equal(d.injectMinSessions, 2, "default minimum window size");
-    assert.equal(d.injectCooldownHours, 6, "default cooldown");
 
     process.env.PI_HISTORY_TRAJECTORY_INJECT = "0";
     assert.equal(resolveTrajectoryConfig().injectOnSessionStart, false, "inject can be turned off alone");
@@ -383,14 +386,8 @@ test("session-start injection is configurable and off-switchable", () => {
 
     delete process.env.PI_HISTORY_TRAJECTORY_INJECT;
     process.env.PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS = "5";
-    process.env.PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS = "0";
     const t = resolveTrajectoryConfig();
     assert.equal(t.injectMinSessions, 5, "min sessions override");
-    assert.equal(t.injectCooldownHours, 0, "cooldown 0 disables the cooldown");
-
-    // A junk cooldown falls back to the default rather than producing NaN hours.
-    process.env.PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS = "banana";
-    assert.equal(resolveTrajectoryConfig().injectCooldownHours, 6, "invalid cooldown falls back");
 
     // The master switch still wins over the injection-specific setting.
     process.env.PI_HISTORY_TRAJECTORY = "0";
@@ -424,6 +421,33 @@ test("trajectory config is opt-out via env and settings", () => {
   } finally {
     process.env = prev;
   }
+});
+
+test("briefing dedupe is durable and per-session, not time-based", () => {
+  // A fresh session has no briefing in its branch, so it is eligible.
+  assert.equal(branchAlreadyBriefed([]), false, "empty branch is not briefed");
+  assert.equal(
+    branchAlreadyBriefed([{ customType: "user" }, { customType: "assistant" }]),
+    false,
+    "ordinary turns do not count as a briefing",
+  );
+
+  // Once injected, the branch records it — so a resumed session never double-injects,
+  // regardless of how much time has passed. This is what replaced the cooldown.
+  assert.equal(
+    branchAlreadyBriefed([{ customType: "user" }, { customType: TRAJECTORY_MESSAGE_TYPE }]),
+    true,
+    "branch containing a briefing is deduped",
+  );
+
+  // Two separate sessions in the same directory are independent: each starts with an empty
+  // branch and gets its own briefing. Under the old per-directory cooldown the second would
+  // have been silently suppressed for 6 hours.
+  assert.equal(branchAlreadyBriefed([]), false, "a second session in the same cwd is eligible");
+
+  // An unreadable branch must never cause a double injection.
+  assert.equal(branchAlreadyBriefed(undefined), true, "unreadable branch refuses to inject");
+  assert.equal(branchAlreadyBriefed("nonsense"), true, "non-array branch refuses to inject");
 });
 
 test("boilerplate rules are pluggable: Orca can be dropped and custom profiles added", () => {

@@ -149,8 +149,7 @@ Optional settings in `~/.pi/agent/settings.json`:
     "trajectoryTier3Days": 21,
     "trajectoryPromptTemplate": "default",
     "trajectoryInject": true,
-    "trajectoryInjectMinSessions": 2,
-    "trajectoryInjectCooldownHours": 6
+    "trajectoryInjectMinSessions": 2
   }
 }
 ```
@@ -178,7 +177,6 @@ Or via environment variables:
 | `PI_HISTORY_TRAJECTORY_INSTRUCTIONS` | — | Extra lens instructions appended to the prompt |
 | `PI_HISTORY_TRAJECTORY_INJECT` | `1` | Set to `0`/`false` to stop injecting a briefing at session start (tools still work) |
 | `PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS` | `2` | Minimum sessions in the window before a briefing is worth injecting |
-| `PI_HISTORY_TRAJECTORY_INJECT_COOLDOWN_HOURS` | `6` | Hours before re-injecting in the same directory; `0` injects every session |
 | `PI_HISTORY_HARNESS` | `orca` | Comma-separated bundled harness profiles for boilerplate detection; `none` drops all harness-specific rules |
 | `PI_HISTORY_BOILERPLATE_PREFIXES` | — | Comma-separated raw prefix additions |
 | `PI_HISTORY_BOILERPLATE_INFIXES` | — | Comma-separated raw substring additions |
@@ -202,10 +200,12 @@ A trajectory briefing is injected automatically at the start of a session, so th
 
 Guards, so it does not become noise or cost:
 
-- **First run only.** Injection happens once per session, on the first user-initiated run.
+- **First run only.** Injection happens once per session, on the first user-initiated run. Dedupe is durable and per-session: the session branch itself records whether a briefing was injected, so resuming, compacting, or restarting never double-injects, and a second session in the same directory is a genuinely new context and *is* briefed.
 - **Minimum window.** Skipped unless the window holds at least `injectMinSessions` sessions (default 2), so a fresh install or a quiet stretch says nothing.
-- **Cooldown.** After injecting in a directory, it will not inject again there for `injectCooldownHours` (default 6). The state is persisted to `trajectory-inject.json` beside the database, because each `pi` invocation is a separate process. Set to `0` to inject on every new session.
-- **Fail open.** Any error in window assembly or synthesis is swallowed; the session proceeds normally, unbriefed.
+- **Humans only.** The window is scoped to `actor = 'human'`, so bot and automation panes are never briefed and are excluded from the window a human sees. This is what keeps the extension usable single-player and shareable without per-user configuration.
+- **Fail open, but visibly.** A synthesis error never blocks the session; it logs to stderr and raises a UI notification, so a missing model or an empty window is distinguishable from "nothing to say".
+
+Retrieval and injection are deliberately separate: `session_start` assembles the window and runs the completion, then `before_agent_start` injects the result once with no work of its own. That keeps the model call off the first prompt's critical path and makes the inject step incapable of failing.
 
 **Trajectory** mirrors the tiering of the memory-service lens (24h full detail / 5d rollups / 21d arc).
 
