@@ -31,6 +31,39 @@ pi -e git:github.com/JGrubb/pi-extension-sqlite-history
 
 Inside Pi, run `/history-reindex` to backfill existing JSONL sessions (and `/history-embed` if you enabled an embedding provider).
 
+## Importing your Claude history
+
+If you are migrating from Claude, the bundled importer folds your Claude transcripts into the same `history.db`, so `history_search`, `history_handoff`, and the session-start trajectory briefing see your prior work from day one. It is stdlib-only Python 3 and idempotent — re-run it any time.
+
+```bash
+python3 ~/.pi/agent/git/github.com/JGrubb/pi-extension-sqlite-history/scripts/import-claude.py
+```
+
+(If you cloned the repo instead of installing via `pi install`, the script is at `scripts/import-claude.py` in your clone.)
+
+What it reads, and what each source becomes:
+
+| Source | Location | Project in `history.db` |
+|---|---|---|
+| Claude Code | `~/.claude/projects/*/*.jsonl` (or `$CLAUDE_CONFIG_DIR/projects`) | `claude-code/<folder>` |
+| Claude Code subagents | `~/.claude/projects/*/*/subagents/agent-*.jsonl` | same, linked via `parent_session` |
+| Claude Desktop / Cowork | `local-agent-mode-sessions/*/*/local_*/.claude/projects/*/*.jsonl` (macOS `~/Library/Application Support/Claude/`, Linux `~/.config/Claude/`, Windows `%APPDATA%\Claude\`) | `claude-cowork/<selected folder>` |
+| Cowork subagents | `…/subagents/agent-*.jsonl` | same, linked via `parent_session` |
+| claude.ai chats | `conversations.json` from a data export, via `--export PATH` or dropped at `~/Downloads/conversations.json` / `~/.local/share/claude-export/conversations.json` | `claude-chat` |
+
+Notes:
+
+- **claude.ai chats need an export.** They live server-side, not on disk: in Claude, Settings → Privacy → Export data, wait for the email, then `unzip` and point `--export` at `conversations.json`.
+- **Subagent sidechains** carry their parent's `sessionId`, so they are stored as `<parent>:agent:<agentId>` sessions with `parent_session` set, instead of colliding with the parent.
+- **Tool calls are paired** (assistant `tool_use` + user `tool_result`), with result text capped the same way the live ingester caps it.
+- **Not imported:** the `audit.jsonl` beside each Cowork `local_*` run. It is a large raw API event log whose conversation content is already covered by the `.claude` transcripts.
+- A fresh machine works too: if the database does not exist yet, the importer creates the schema (identical to the extension's), and it respects `--db`, `$PI_HISTORY_DB_PATH`, or `sqliteHistory.dbPath` in `~/.pi/agent/settings.json`.
+- Imports are exact copies, not summaries, and they keep the original timestamps, so they land in the right place in the trajectory window.
+
+Useful flags: `--dry-run` (parse and report, write nothing), `--no-subagents`, `--verbose`, `--db PATH`, `--export PATH` (repeatable).
+
+After importing, run `/history-embed` inside Pi to generate embeddings for the new turns (or run the backfill once on next start). Then `/reload` if Pi is already open.
+
 ## Embedding providers
 
 Configure via `~/.pi/agent/settings.json` under `sqliteHistory` or via environment variables:

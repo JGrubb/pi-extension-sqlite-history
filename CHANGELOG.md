@@ -2,6 +2,18 @@
 
 All notable changes to `pi-extension-sqlite-history` are documented in this file.
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- **`scripts/import-claude.py` — bundled Claude history importer.** Migrates Claude Code, Claude Desktop / Cowork, and claude.ai export conversations into the same `history.db`, so search, handoff, and the trajectory briefing cover pre-Pi work. Stdlib-only Python 3, idempotent (tracks `(file_path, mtime_ms, size_bytes)` in `ingest_files`), and creates the extension's schema itself when the database does not exist yet.
+  - Reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`), Cowork `local-agent-mode-sessions` under the per-platform Claude data dir, and claude.ai `conversations.json` exports (`--export PATH`, `$CLAUDE_EXPORT_PATH`, or auto-discovered in `~/Downloads` / `~/.local/share/claude-export`).
+  - **Subagent sidechains** (`subagents/agent-*.jsonl`, previously skipped) are imported as `<parent>:agent:<agentId>` sessions with `parent_session` set. They carry the parent's `sessionId` in every entry, so keying them by file would have collided with the parent; they are also ordered after their parent so the link resolves.
+  - **claude.ai chats** land under project `claude-chat`, keyed by conversation uuid, with `thinking` blocks and attachment filenames preserved.
+  - Cowork metadata is now looked up by `cliSessionId`, local `sessionId`, and the `local_*` directory name, so sidechain transcripts inherit their run's title and selected folder.
+  - Flags: `--db`, `--export` (repeatable), `--no-subagents`, `--dry-run`, `--verbose`; DB path resolves from `--db` → `$PI_HISTORY_DB_PATH` → `sqliteHistory.dbPath` in `~/.pi/agent/settings.json` → default.
+  - Cowork `audit.jsonl` is deliberately not imported (raw API event log already covered by the `.claude` transcripts).
+- README section **“Importing your Claude history”** with source/path table, export instructions, and flags.
+
 ## [0.3.1] - 2026-12-25
 
 ### Fixed
