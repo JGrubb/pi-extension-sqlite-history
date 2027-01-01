@@ -1,14 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { DatabaseSync } from "node:sqlite";
-import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { ensureSchema, openDb, resolveDbPath, resolveSessionsDir } from "./db.ts";
 import { embedPendingTurns } from "./embeddings.ts";
 export { registerEmbedProvider, type EmbedConfig, type EmbedProvider } from "./embeddings.ts";
 import { syncAllSessionFiles, upsertParsedSession } from "./ingest.ts";
-import { parseEntries } from "./parser.ts";
-import { describeBoilerplateRules } from "./parser.ts";
+import { describeBoilerplateRules, parseEntries } from "./parser.ts";
 import {
   getHistoryStats,
   getSessionSlice,
@@ -16,14 +14,6 @@ import {
   runReadOnlySql,
   type SearchHit,
 } from "./search.ts";
-import {
-  branchAlreadyBriefed,
-  buildActivityWindow,
-  resolveTrajectoryConfig,
-  TRAJECTORY_MESSAGE_TYPE,
-  type WindowConfig,
-} from "./trajectory.ts";
-import { synthesizeTrajectory, DEFAULT_HANDOFF_PROMPT } from "./synthesize.ts";
 import { backfillBoilerplate } from "./backfill.ts";
 import { digTopic, formatDig, DEFAULT_DIG, type DigConfig } from "./dig.ts";
 function formatHits(
@@ -67,8 +57,6 @@ function formatHits(
 export default function (pi: ExtensionAPI) {
   const dbPath = resolveDbPath();
   const sessionsDir = resolveSessionsDir();
-  // Resolved before any handler so `session_start` can consult it; declared once here.
-  const trajectoryCfg = resolveTrajectoryConfig();
 
   let db: DatabaseSync | null = null;
   let bgTimer: ReturnType<typeof setTimeout> | null = null;
@@ -180,98 +168,6 @@ export default function (pi: ExtensionAPI) {
       // fail open, but say so — a silent failure here is indistinguishable from "nothing to say"
       console.error(`[sqlite-history] session indexing failed: ${err}`);
     }
-
-    // Fetch phase: assemble the window and synthesize the briefing up front, so the inject
-    // hook is pure and the model call is off the first prompt's critical path.
-    pendingBriefing = null;
-    if (!trajectoryCfg.enabled || !trajectoryCfg.injectOnSessionStart) return;
-
-    // Bots are excluded by default (`actor = 'human'` in buildActivityWindow), and a bot pane
-    // is not briefed about itself. Set includeBots in config to brief non-human actors too.
-    try {
-      const sessionId = ctx.sessionManager.getSessionId?.() ?? undefined;
-      if (sessionId && alreadyBriefed(ctx)) return;
-
-      const win = buildActivityWindow(getDb(), {
-        ...trajectoryCfg.window,
-        excludeSessionId: sessionId,
-      });
-
-      if (win.sessionCount < trajectoryCfg.injectMinSessions || !win.text.trim()) {
-        console.error(
-          `[sqlite-history] trajectory briefing skipped: window has ${win.sessionCount} session(s) ` +
-            `(need ${trajectoryCfg.injectMinSessions}) and ${win.text.trim().length} chars of text`,
-        );
-        return;
-      }
-
-      const text = await synthesizeTrajectory(ctx, win.text, {
-        instructions: trajectoryCfg.customInstructions,
-        promptTemplate: trajectoryCfg.promptTemplate,
-      });
-      pendingBriefing = text;
-      ctx.ui.notify(`Trajectory briefing ready (${win.sessionCount} sessions)`, "info");
-    } catch (err) {
-      // Never block a session on briefing failure, but report it rather than swallowing it.
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`[sqlite-history] trajectory briefing failed: ${message}`);
-      ctx.ui.notify(`Trajectory briefing failed: ${message}`, "error");
-    }
-  });
-
-
-  // ---------------------------------------------------------------------------
-  // Session-start injection
-  //
-  // Mirrors the interaction shape of memory-service's client (pi-extension/index.ts):
-  //
-  //   session_start      -> build the window and synthesize -> stash in `pendingBriefing`
-  //   before_agent_start -> if (pendingBriefing) inject once; pendingBriefing = null
-  //
-  // Splitting fetch from inject keeps the model call off the first prompt's critical path and
-  // makes the inject step pure, so it cannot fail. Dedupe is DURABLE and per-session: the
-  // session branch itself records whether a briefing was injected, which survives resume,
-  // compaction, and process restart. An earlier revision used a 6-hour per-directory cooldown
-  // in a JSON file instead; that keyed the budget on the wrong thing (every pane in ~/work
-  // shared one slot), let bot panes perturb human accounting, and silently suppressed the
-  // feature whenever the timer had not elapsed. It is gone.
-  // ---------------------------------------------------------------------------
-
-  /** The synthesized briefing awaiting injection this session, or null. */
-  let pendingBriefing: string | null = null;
-
-  /**
-   * Has this session already received a briefing? The session branch is the record, so a
-   * resumed session does not pay twice and a fresh session always starts clean.
-   */
-  function alreadyBriefed(ctx: ExtensionContext): boolean {
-    try {
-      return branchAlreadyBriefed(ctx.sessionManager.getBranch());
-    } catch {
-      // If the branch is unreadable, prefer not to inject rather than risk a duplicate.
-      return true;
-    }
-  }
-
-  pi.on("before_agent_start", async (event) => {
-    if (event.messageType === "custom") return;
-    if (!pendingBriefing) return;
-    const content = pendingBriefing;
-    pendingBriefing = null; // inject once
-    return {
-      message: {
-        customType: TRAJECTORY_MESSAGE_TYPE,
-        content,
-        display: true,
-      },
-    };
-  });
-
-  pi.registerMessageRenderer(TRAJECTORY_MESSAGE_TYPE, (message, _options, theme) => {
-    const header = theme.fg("accent", theme.bold("Working Trajectory (local history)"));
-    const box = new Box(1, 1, (t: string) => theme.bg("customMessageBg", t));
-    box.addChild(new Text(`${header}\n${String(message.content)}`, 0, 0));
-    return box;
   });
 
   pi.on("tool_execution_end", async (event) => {
@@ -313,28 +209,28 @@ export default function (pi: ExtensionAPI) {
   // ---------------------------------------------------------------------------
 
   // ---------------------------------------------------------------------------
-  // handoff (topic-scoped)
+  // handoff (topic-scoped, pure SQL)
   // ---------------------------------------------------------------------------
 
   pi.registerTool({
     name: "history_handoff",
     label: "History Handoff",
     description: [
-      "Dig up everything local history knows about ONE topic and produce a resumption briefing: where we are, where we left off, what's still open, and where to start.",
-      "Use when resuming a thread by name (e.g. 'Valhalla garbage collection', 'the LiteLLM broker', 'FIN-701') rather than asking about recent activity in general.",
-      "Evidence gathering is pure SQL across four channels (full-text search, touched paths, commands run, matching sessions), so it finds the thread even when wording drifted over months. One model call synthesizes it.",
-      "Pass raw_only=true to get the assembled evidence with no model call.",
+      "Dig up everything local SQLite history knows about ONE topic: matching sessions, chronological excerpts, touched paths, commands run, and extracted anchors.",
+      "Use when resuming a thread by name (e.g. 'Valhalla garbage collection', 'the LiteLLM broker', 'FIN-701', 'Code Review story').",
+      "Pure SQL across four channels (no separate LLM call) — returns the raw assembled evidence straight to you.",
     ].join("\n"),
-    promptSnippet: "Dig up a topic's local history and brief me on where we left off",
+    promptSnippet: "Dig up a topic's local SQLite history (sessions, excerpts, paths, commands, anchors)",
+    promptGuidelines: [
+      "Use history_handoff when the user asks to resume or recap a specific topic or thread (e.g. 'where were we on X').",
+    ],
     parameters: Type.Object({
       topic: Type.String({ description: "Topic to resume, e.g. 'valhalla garbage collection', 'FIN-701', 'litellm broker'" }),
       days: Type.Optional(Type.Number({ description: "How far back to sweep (default 180)" })),
       per_channel: Type.Optional(Type.Number({ description: "Max evidence rows per channel (default 40)" })),
       include_bots: Type.Optional(Type.Boolean({ description: "Include bot/automated sessions (default false)" })),
-      raw_only: Type.Optional(Type.Boolean({ description: "Return the assembled dig without LLM synthesis" })),
-      instructions: Type.Optional(Type.String({ description: "Extra synthesis instructions" })),
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params) {
       const topic = String(params.topic ?? "").trim();
       if (!topic) throw new Error("history_handoff requires a non-empty topic.");
       const cfg: Partial<DigConfig> = {
@@ -345,28 +241,15 @@ export default function (pi: ExtensionAPI) {
       const ev = digTopic(getDb(), topic, cfg);
       const dig = formatDig(topic, ev);
       const header = `Topic "${topic}": ${ev.sessions.length} sessions, ${ev.timeline.length} excerpts, ${ev.files.length} paths over the last ${cfg.days} days (${dig.length} chars).`;
-
-      if (params.raw_only) {
-        return {
-          content: [{ type: "text", text: `${header}\n\n${dig}` }],
-          details: { topic, ...cfg, sessions: ev.sessions.length, excerpts: ev.timeline.length, raw: true },
-        };
-      }
-
-      const synthesized = await synthesizeTrajectory(ctx, dig, {
-        promptTemplate: DEFAULT_HANDOFF_PROMPT,
-        instructions: params.instructions,
-        maxTokens: 2500,
-      });
       return {
-        content: [{ type: "text", text: `${synthesized}\n\n---\n${header}` }],
+        content: [{ type: "text", text: `${header}\n\n${dig}` }],
         details: {
           topic,
+          ...cfg,
           sessions: ev.sessions.length,
           excerpts: ev.timeline.length,
           anchors: ev.related.length,
           digChars: dig.length,
-          raw: false,
         },
       };
     },
@@ -401,66 +284,6 @@ export default function (pi: ExtensionAPI) {
       };
     },
   });
-
-  // ---------------------------------------------------------------------------
-  // Trajectory (opt-out)
-  // ---------------------------------------------------------------------------
-
-  if (trajectoryCfg.enabled) {
-    pi.registerTool({
-      name: "history_trajectory",
-      label: "History Trajectory",
-      description: [
-        "Assemble a multi-horizon activity window from local Pi session history (SQLite only, no LLM), then synthesize it into a three-section Working Trajectory briefing.",
-        "Tiers mirror the memory-service defaults: tier1 = last 24h full detail (user prompts, files, errors), tier2 = last 5d rollups, tier3 = last 21d one-line arc.",
-        "Source signal is your own user prompts plus tool-call targets, so it is lossless and requires no background summarization.",
-        "Pass raw_only=true to get just the deterministic window with no LLM call.",
-      ].join("\n"),
-      promptSnippet: "Build a multi-horizon activity window / Working Trajectory from local SQLite history",
-      parameters: Type.Object({
-        tier1_hours: Type.Optional(Type.Number({ description: "Tier 1 (full detail) horizon in hours (default 24)" })),
-        tier2_days: Type.Optional(Type.Number({ description: "Tier 2 (rollup) horizon in days (default 5)" })),
-        tier3_days: Type.Optional(Type.Number({ description: "Tier 3 (background arc) horizon in days (default 21)" })),
-        project: Type.Optional(Type.String({ description: "Restrict the window to a project/cwd substring" })),
-        include_bots: Type.Optional(Type.Boolean({ description: "Include bot/automated sessions (default false)" })),
-        raw_only: Type.Optional(Type.Boolean({ description: "Return only the raw activity window, skipping LLM synthesis" })),
-        instructions: Type.Optional(Type.String({ description: "Extra synthesis instructions (e.g. 'focus on the AI gateway')" })),
-      }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        const cfg: Partial<WindowConfig> = {
-          tier1_hours: params.tier1_hours ?? trajectoryCfg.window.tier1_hours,
-          tier2_days: params.tier2_days ?? trajectoryCfg.window.tier2_days,
-          tier3_days: params.tier3_days ?? trajectoryCfg.window.tier3_days,
-          project: params.project,
-          includeBots: Boolean(params.include_bots),
-        };
-        const win = buildActivityWindow(getDb(), cfg);
-        const header = `Window: ${win.sessionCount} sessions (tier1 ${win.tierCounts.tier1}, tier2 ${win.tierCounts.tier2}, tier3 ${win.tierCounts.tier3}); latest activity ${win.latestActivity ?? "-"} (${win.text.length} chars).`;
-
-        if (params.raw_only) {
-          return {
-            content: [{ type: "text", text: `${header}\n\n${win.text}` }],
-            details: { ...win.tierCounts, sessions: win.sessionCount, raw: true },
-          };
-        }
-
-        const synthesized = await synthesizeTrajectory(ctx, win.text, {
-          instructions: params.instructions ?? trajectoryCfg.customInstructions,
-          promptTemplate: trajectoryCfg.promptTemplate,
-        });
-        return {
-          content: [{ type: "text", text: `${synthesized}\n\n---\n${header}` }],
-          details: {
-            ...win.tierCounts,
-            sessions: win.sessionCount,
-            windowChars: win.text.length,
-            synthesisChars: synthesized.length,
-            raw: false,
-          },
-        };
-      },
-    });
-  }
 
   pi.registerTool({
     name: "history_session",
@@ -589,72 +412,20 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("history-trajectory", {
-    description: "Render the Working Trajectory briefing from local history (pass --raw for the window only)",
-    handler: async (args, ctx) => {
-      if (!trajectoryCfg.enabled) {
-        ctx.ui.notify(
-          "Trajectory is disabled (PI_HISTORY_TRAJECTORY=0 or sqliteHistory.trajectoryEnabled=false).",
-          "warning",
-        );
-        return;
-      }
-      const raw = args.includes("--raw");
-      const win = buildActivityWindow(getDb(), trajectoryCfg.window);
-      if (raw) {
-        ctx.ui.notify(
-          `Trajectory window: ${win.sessionCount} sessions (t1 ${win.tierCounts.tier1}, t2 ${win.tierCounts.tier2}, t3 ${win.tierCounts.tier3}), ${win.text.length} chars`,
-          "info",
-        );
-        return;
-      }
-      ctx.ui.notify("Synthesizing trajectory...", "info");
-      try {
-        const text = await synthesizeTrajectory(ctx, win.text, {
-          instructions: trajectoryCfg.customInstructions,
-          promptTemplate: trajectoryCfg.promptTemplate,
-        });
-        ctx.ui.notify(text, "info");
-      } catch (e) {
-        ctx.ui.notify(`Trajectory synthesis failed: ${(e as Error).message}`, "error");
-      }
-    },
-  });
-
   pi.registerCommand("history-handoff", {
-    description: "Dig up one topic from local history and brief you on where you left off (pass --raw for the evidence)",
+    description: "Dig up one topic from local SQLite history (sessions, excerpts, paths, commands, anchors)",
     handler: async (args, ctx) => {
-      if (!trajectoryCfg.enabled) {
-        ctx.ui.notify(
-          "Handoff is disabled (PI_HISTORY_TRAJECTORY=0 or sqliteHistory.trajectoryEnabled=false).",
-          "warning",
-        );
-        return;
-      }
-      const raw = args.includes("--raw");
-      const topic = args.replace("--raw", "").trim();
+      const topic = args.trim();
       if (!topic) {
-        ctx.ui.notify("Usage: /history-handoff <topic> [--raw]", "info");
+        ctx.ui.notify("Usage: /history-handoff <topic>", "info");
         return;
       }
       const ev = digTopic(getDb(), topic, {});
       const dig = formatDig(topic, ev);
       ctx.ui.notify(
-        `Dig: ${ev.sessions.length} sessions, ${ev.timeline.length} excerpts, ${ev.related.length} anchors (${dig.length} chars)`,
+        `Dig: ${ev.sessions.length} sessions, ${ev.timeline.length} excerpts, ${ev.related.length} anchors (${dig.length} chars)\n\n${dig.slice(0, 1200)}`,
         "info",
       );
-      if (raw) return;
-      ctx.ui.notify("Synthesizing handoff...", "info");
-      try {
-        const text = await synthesizeTrajectory(ctx, dig, {
-          promptTemplate: DEFAULT_HANDOFF_PROMPT,
-          instructions: trajectoryCfg.customInstructions,
-          maxTokens: 2500,
-        });
-        ctx.ui.notify(text, "info");
-      } catch (e) {
-        ctx.ui.notify(`Handoff synthesis failed: ${(e as Error).message}`, "error");
-      }
     },
   });
 

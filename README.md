@@ -119,8 +119,7 @@ You can also register an in-process provider programmatically via `registerEmbed
 - **`history_search`** — Hybrid (FTS5 + local semantic RRF), `fts`-only, or `semantic`-only search with filters for `scope` (`all | messages | tools`), `project_filter`, `role`, `tool_name`, `errors_only`, `since` (`24h`, `7d`, `2w`, ISO date), and `exclude_bots` (default `true`).
 - **`history_session`** — Inspect turns around a hit (`around_turn`, `turn_window`), or fetch a single `entry_id` untruncated.
 - **`history_sql`** — Run read-only `SELECT` / `WITH` / `EXPLAIN` / `PRAGMA` queries against `sessions`, `messages`, `tool_calls`, `turn_embeddings`, `recent_sessions`, `messages_fts`, and `tool_calls_fts` (capped at 100 rows / 24 KB).
-- **`history_trajectory`** — Assemble a multi-horizon activity window from local history (SQLite only, no LLM), then synthesize a three-section Working Trajectory briefing with the session's active model. Tiers: `tier1_hours` (24) full detail, `tier2_days` (5) rollups, `tier3_days` (21) one-line arc. Pass `raw_only=true` for the window with no model call. **Time-scoped** — use it for "what have I been doing lately".
-- **`history_handoff`** — Dig up everything local history knows about **one topic** and produce a resumption briefing: where we are, where we left off, what's still open, where to start. Give it a name (`"valhalla garbage collection"`, `"litellm broker"`, `"FIN-701"`). Evidence gathering is pure SQL across four channels (full-text recall, touched paths, commands run, matching sessions); one model call synthesizes. Pass `raw_only=true` for the evidence. **Topic-scoped** — use it when resuming a thread by name.
+- **`history_handoff`** — Dig up everything local history knows about **one topic** (e.g. `"valhalla garbage collection"`, `"litellm broker"`, `"FIN-701"`). Pure SQL across four channels (full-text recall, touched paths, commands run, matching sessions) plus extracted ticket/bucket/table anchors, handed straight to the active model with zero extra LLM calls.
 
 ## Slash commands
 
@@ -128,8 +127,7 @@ You can also register an in-process provider programmatically via `registerEmbed
 - `/history-reindex [--full]` — Incrementally index all `~/.pi/agent/sessions/**/*.jsonl` files (or `--full` to re-scan everything).
 - `/history-embed [--all-actors] [--limit N]` — Generate local Ollama embeddings for unembedded turns.
 - `/history-search <query>` — Run a quick hybrid search from the prompt bar.
-- `/history-trajectory [--raw]` — Render the Working Trajectory briefing (or just report window coverage with `--raw`).
-- `/history-handoff <topic>` — Print the evidence dig for a topic (`--raw`), or the synthesized resumption brief.
+- `/history-handoff <topic>` — Print the four-channel SQL evidence dig for a topic.
 - `/history-backfill-boilerplate` — One-shot: reclassify already-ingested harness preambles (Orca dispatcher briefs, automations, coordination mail) as boilerplate and clear them from FTS. Needed once after upgrading an existing DB, since ingested rows are never revisited.
 
 ## Configuration
@@ -142,14 +140,7 @@ Optional settings in `~/.pi/agent/settings.json`:
     "dbPath": "~/.pi/agent/history/history.db",
     "embedEnabled": true,
     "ollamaUrl": "http://127.0.0.1:11434",
-    "embedModel": "nomic-embed-text",
-    "trajectoryEnabled": true,
-    "trajectoryTier1Hours": 24,
-    "trajectoryTier2Days": 5,
-    "trajectoryTier3Days": 21,
-    "trajectoryPromptTemplate": "default",
-    "trajectoryInject": true,
-    "trajectoryInjectMinSessions": 2
+    "embedModel": "nomic-embed-text"
   }
 }
 ```
@@ -168,61 +159,19 @@ Or via environment variables:
 | `PI_HISTORY_EMBED_DIMS` | — | Optional `dimensions` parameter for OpenAI-compatible endpoints |
 | `PI_HISTORY_EMBED_COMMAND` | — | Shell command for `embedProvider="command"` |
 | `PI_HISTORY_BOT_PATTERNS` | — | Comma-separated `cwd`/path substrings to tag as `actor='bot'` |
-| `PI_HISTORY_TRAJECTORY` | `1` | Set to `0` to disable the `history_trajectory` tool and `/history-trajectory` command |
-| `PI_HISTORY_TRAJECTORY_OFF` | — | Set to `1` as a kill switch (overrides everything else) |
-| `PI_HISTORY_TRAJECTORY_TIER1_HOURS` | `24` | Tier 1 (full detail) horizon in hours |
-| `PI_HISTORY_TRAJECTORY_TIER2_DAYS` | `5` | Tier 2 (rollup) horizon in days |
-| `PI_HISTORY_TRAJECTORY_TIER3_DAYS` | `21` | Tier 3 (background arc) horizon in days |
-| `PI_HISTORY_TRAJECTORY_PROMPT` | preset name or full template | Override the trajectory prompt template. Presets: `default` (short, ~450 words: arc / theme / anchors), `elaborate` (long-form with an explicit open-edges section), `minimal` (the plain "what's the theme" question). A value that is not a preset name is treated as a literal template; all presets support `{{CUSTOM_INSTRUCTIONS}}`. |
-| `PI_HISTORY_TRAJECTORY_INSTRUCTIONS` | — | Extra lens instructions appended to the prompt |
-| `PI_HISTORY_TRAJECTORY_INJECT` | `1` | Set to `0`/`false` to stop injecting a briefing at session start (tools still work) |
-| `PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS` | `2` | Minimum sessions in the window before a briefing is worth injecting |
 | `PI_HISTORY_HARNESS` | `orca` | Comma-separated bundled harness profiles for boilerplate detection; `none` drops all harness-specific rules |
 | `PI_HISTORY_BOILERPLATE_PREFIXES` | — | Comma-separated raw prefix additions |
 | `PI_HISTORY_BOILERPLATE_INFIXES` | — | Comma-separated raw substring additions |
 | `PI_HISTORY_BOILERPLATE_PATTERNS` | — | Comma-separated raw regex sources (invalid entries ignored) |
 | `PI_HISTORY_BOILERPLATE_OFF` | — | Set to `1` to disable all profiles and env additions, leaving only the neutral core |
 
-## Trajectory and handoff (opt-out)
+## Topic handoff (`history_handoff`)
 
-Two tools, two different questions:
-
-| | Question | Scope | Prompt |
-|---|---|---|---|
-| `history_trajectory` | "What have I been working on lately, and what's the theme?" | Time (tiers) | Long three-section lens |
-| `history_handoff` | "Where did we leave off on X, and what's still open?" | Topic | Short resumption brief |
-
-Both build their evidence deterministically with SQL — no background summarization pass, nothing compressed or pre-interpreted — and make exactly one model call to synthesize, against the model already selected. `raw_only=true` skips the call on either.
-
-### Session-start injection
-
-A trajectory briefing is injected automatically at the start of a session, so the first prompt does not have to re-establish context. This mirrors what a hosted memory extension did previously and is on by default.
-
-Guards, so it does not become noise or cost:
-
-- **First run only.** Injection happens once per session, on the first user-initiated run. Dedupe is durable and per-session: the session branch itself records whether a briefing was injected, so resuming, compacting, or restarting never double-injects, and a second session in the same directory is a genuinely new context and *is* briefed.
-- **Minimum window.** Skipped unless the window holds at least `injectMinSessions` sessions (default 2), so a fresh install or a quiet stretch says nothing.
-- **Humans only.** The window is scoped to `actor = 'human'`, so bot and automation panes are never briefed and are excluded from the window a human sees. This is what keeps the extension usable single-player and shareable without per-user configuration.
-- **Fail open, but visibly.** A synthesis error never blocks the session; it logs to stderr and raises a UI notification, so a missing model or an empty window is distinguishable from "nothing to say".
-
-Retrieval and injection are deliberately separate: `session_start` assembles the window and runs the completion, then `before_agent_start` injects the result once with no work of its own. That keeps the model call off the first prompt's critical path and makes the inject step incapable of failing.
-
-**Trajectory** mirrors the tiering of the memory-service lens (24h full detail / 5d rollups / 21d arc).
-
-**Handoff** sweeps a topic over 180 days by default, gathering evidence through four independent channels so a thread is found even when wording drifted over months: full-text recall (terms OR-ed for recall, then ranked by how many topic terms each match contains), paths touched, commands run, and sessions whose prompts mention the topic. Ticket keys, buckets, and table names are extracted as anchors from both the matched messages and the matching sessions' full transcripts.
-
-To turn both off:
-
-```bash
-PI_HISTORY_TRAJECTORY=0 pi          # kills both tools and their commands
-
-# Or permanently in settings.json
-{"sqliteHistory": {"trajectoryEnabled": false}}
-```
+`history_handoff` sweeps a topic over 180 days by default, gathering evidence through four independent SQL channels so a thread is found even when wording drifted over months: full-text recall (terms OR-ed for recall, then ranked by how many topic terms each match contains), paths touched, commands run, and sessions whose prompts mention the topic. Ticket keys, buckets, and table names are extracted as anchors from both the matched messages and the matching sessions' full transcripts, and returned directly to the active model with no intermediate LLM call.
 
 ## Harness boilerplate (pluggable)
 
-Session transcripts frequently contain harness-injected text that arrives as an ordinary `user` turn but carries no human intent — dispatcher briefs, automations, coordination mail, wakeup notices. Left alone, this text dominates both search results and the trajectory window.
+Session transcripts frequently contain harness-injected text that arrives as an ordinary `user` turn but carries no human intent — dispatcher briefs, automations, coordination mail, wakeup notices. Left alone, this text dominates search results and topic digs.
 
 The classifier has a **harness-neutral core** plus named **profiles**:
 

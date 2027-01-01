@@ -14,14 +14,7 @@ import {
 import { syncAllSessionFiles, upsertParsedSession } from "./ingest.ts";
 import { describeBoilerplateRules, isBoilerplateMessage, parseEntries, resetBoilerplateRules } from "./parser.ts";
 import { getHistoryStats, getSessionSlice, hybridSearchHistory, runReadOnlySql, searchHistory } from "./search.ts";
-import {
-  branchAlreadyBriefed,
-  buildActivityWindow,
-  resolveTrajectoryConfig,
-  TRAJECTORY_MESSAGE_TYPE,
-} from "./trajectory.ts";
 import { digTopic, formatDig } from "./dig.ts";
-import { DEFAULT_TRAJECTORY_PROMPT, ELABORATE_TRAJECTORY_PROMPT, resolveTrajectoryPrompt, TRAJECTORY_PROMPT_PRESETS } from "./synthesize.ts";
 
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), "pi-sqlite-history-test-"));
@@ -307,149 +300,6 @@ test("harness boilerplate detection covers Orca preambles but not human prompts"
   assert.equal(isBoilerplateMessage("system", null, "anything"), true);
 });
 
-test("trajectory window tiers sessions by recency and excludes boilerplate-only sessions", () => {
-  const dir = makeTempDir();
-  try {
-    const db = openDb(join(dir, "history.db"));
-    ensureSchema(db);
-
-    const now = Date.now();
-    const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
-    const HOUR = 3600_000;
-
-    const mkSession = (id: string, updatedMsAgo: number) =>
-      db
-        .prepare(
-          `INSERT INTO sessions (id, project, cwd, actor, name, started_at, updated_at, turn_count, message_count, tool_call_count)
-           VALUES (?, 'work', '/home/dev/work', 'human', ?, ?, ?, 1, 1, 0)`,
-        )
-        .run(id, `sess-${id}`, iso(updatedMsAgo + HOUR), iso(updatedMsAgo));
-
-    const mkUserMsg = (sid: string, text: string, isBoiler: number) =>
-      db
-        .prepare(
-          `INSERT INTO messages (session_id, entry_id, seq, turn_index, entry_type, role, is_boilerplate, text_content, fts_body, timestamp)
-           VALUES (?, ?, 1, 1, 'message', 'user', ?, ?, '', ?)`,
-        )
-        .run(sid, `${sid}-e1`, isBoiler, text, iso(HOUR));
-
-    mkSession("s-tier1", 2 * HOUR);
-    mkUserMsg("s-tier1", "help me debug the token broker exchange flow please", 0);
-
-    mkSession("s-tier2", 3 * 24 * HOUR);
-    mkUserMsg("s-tier2", "add staging models for the litellm spend logs table", 0);
-
-    mkSession("s-tier3", 14 * 24 * HOUR);
-    mkUserMsg("s-tier3", "audit the valhalla cassandra storage accounting", 0);
-
-    mkSession("s-boiler", 1 * HOUR);
-    mkUserMsg("s-boiler", "You are working inside Orca, a multi-agent IDE. dispatched worker", 1);
-
-    const win = buildActivityWindow(db, { tier1_hours: 24, tier2_days: 5, tier3_days: 21 });
-
-    assert.equal(win.tierCounts.tier1, 1, "tier1 should hold the 2h session");
-    assert.equal(win.tierCounts.tier2, 1, "tier2 should hold the 3d session");
-    assert.equal(win.tierCounts.tier3, 1, "tier3 should hold the 14d session");
-    assert.ok(win.text.includes("token broker exchange flow"), "tier1 prompt text present");
-    assert.ok(win.text.includes("litellm spend logs"), "tier2 prompt text present");
-    assert.ok(!win.text.includes("working inside Orca"), "boilerplate-only session excluded");
-    assert.equal(win.sessionCount, 4, "boilerplate session still counted as scanned but emitted nothing");
-
-    db.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("session-start injection is configurable and off-switchable", () => {
-  const prev = { ...process.env };
-  try {
-    for (const k of [
-      "PI_HISTORY_TRAJECTORY",
-      "PI_HISTORY_TRAJECTORY_OFF",
-      "PI_HISTORY_TRAJECTORY_INJECT",
-      "PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS",
-    ]) {
-      delete process.env[k];
-    }
-
-    // On by default: losing the session-start briefing silently would be a regression.
-    const d = resolveTrajectoryConfig();
-    assert.equal(d.injectOnSessionStart, true, "injection on by default");
-    assert.equal(d.injectMinSessions, 2, "default minimum window size");
-
-    process.env.PI_HISTORY_TRAJECTORY_INJECT = "0";
-    assert.equal(resolveTrajectoryConfig().injectOnSessionStart, false, "inject can be turned off alone");
-
-    process.env.PI_HISTORY_TRAJECTORY_INJECT = "false";
-    assert.equal(resolveTrajectoryConfig().injectOnSessionStart, false, "false is accepted");
-
-    delete process.env.PI_HISTORY_TRAJECTORY_INJECT;
-    process.env.PI_HISTORY_TRAJECTORY_INJECT_MIN_SESSIONS = "5";
-    const t = resolveTrajectoryConfig();
-    assert.equal(t.injectMinSessions, 5, "min sessions override");
-
-    // The master switch still wins over the injection-specific setting.
-    process.env.PI_HISTORY_TRAJECTORY = "0";
-    const off = resolveTrajectoryConfig();
-    assert.equal(off.enabled, false, "master switch off");
-    assert.equal(off.injectOnSessionStart, true, "flag value itself unchanged; enabled gate governs");
-  } finally {
-    process.env = prev;
-  }
-});
-
-test("trajectory config is opt-out via env and settings", () => {
-  const prev = { ...process.env };
-  try {
-    delete process.env.PI_HISTORY_TRAJECTORY;
-    delete process.env.PI_HISTORY_TRAJECTORY_OFF;
-    delete process.env.PI_HISTORY_TRAJECTORY_TIER1_HOURS;
-
-    assert.equal(resolveTrajectoryConfig().enabled, true, "default enabled");
-
-    process.env.PI_HISTORY_TRAJECTORY = "0";
-    assert.equal(resolveTrajectoryConfig().enabled, false, "PI_HISTORY_TRAJECTORY=0 disables");
-
-    process.env.PI_HISTORY_TRAJECTORY = "1";
-    process.env.PI_HISTORY_TRAJECTORY_OFF = "1";
-    assert.equal(resolveTrajectoryConfig().enabled, false, "kill switch disables");
-    delete process.env.PI_HISTORY_TRAJECTORY_OFF;
-
-    process.env.PI_HISTORY_TRAJECTORY_TIER1_HOURS = "48";
-    assert.equal(resolveTrajectoryConfig().window.tier1_hours, 48, "env overrides tier1");
-  } finally {
-    process.env = prev;
-  }
-});
-
-test("briefing dedupe is durable and per-session, not time-based", () => {
-  // A fresh session has no briefing in its branch, so it is eligible.
-  assert.equal(branchAlreadyBriefed([]), false, "empty branch is not briefed");
-  assert.equal(
-    branchAlreadyBriefed([{ customType: "user" }, { customType: "assistant" }]),
-    false,
-    "ordinary turns do not count as a briefing",
-  );
-
-  // Once injected, the branch records it — so a resumed session never double-injects,
-  // regardless of how much time has passed. This is what replaced the cooldown.
-  assert.equal(
-    branchAlreadyBriefed([{ customType: "user" }, { customType: TRAJECTORY_MESSAGE_TYPE }]),
-    true,
-    "branch containing a briefing is deduped",
-  );
-
-  // Two separate sessions in the same directory are independent: each starts with an empty
-  // branch and gets its own briefing. Under the old per-directory cooldown the second would
-  // have been silently suppressed for 6 hours.
-  assert.equal(branchAlreadyBriefed([]), false, "a second session in the same cwd is eligible");
-
-  // An unreadable branch must never cause a double injection.
-  assert.equal(branchAlreadyBriefed(undefined), true, "unreadable branch refuses to inject");
-  assert.equal(branchAlreadyBriefed("nonsense"), true, "non-array branch refuses to inject");
-});
-
 test("boilerplate rules are pluggable: Orca can be dropped and custom profiles added", () => {
   const prev = { ...process.env };
   const agentDir = mkdtempSync(join(tmpdir(), "pi-history-settings-"));
@@ -633,31 +483,5 @@ test("topic dig gathers evidence across channels, ordered newest-first, and skip
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("trajectory prompt presets resolve by name and custom templates pass through", () => {
-  assert.ok(TRAJECTORY_PROMPT_PRESETS.default, "default preset exists");
-  assert.ok(TRAJECTORY_PROMPT_PRESETS.elaborate, "elaborate preset exists");
-  assert.ok(TRAJECTORY_PROMPT_PRESETS.minimal, "minimal preset exists");
-
-  assert.equal(resolveTrajectoryPrompt("elaborate"), ELABORATE_TRAJECTORY_PROMPT);
-  assert.equal(resolveTrajectoryPrompt("ELABORATE"), ELABORATE_TRAJECTORY_PROMPT, "name match is case-insensitive");
-  assert.equal(resolveTrajectoryPrompt(" default "), DEFAULT_TRAJECTORY_PROMPT, "surrounding whitespace tolerated");
-  assert.equal(resolveTrajectoryPrompt(undefined), undefined);
-
-  // A full template is not a preset name and must survive unchanged.
-  const custom = "Summarize tersely. {{CUSTOM_INSTRUCTIONS}}";
-  assert.equal(resolveTrajectoryPrompt(custom), custom);
-
-  // The tightened default is meaningfully shorter than the elaborate one it replaced.
-  assert.ok(
-    DEFAULT_TRAJECTORY_PROMPT.length < ELABORATE_TRAJECTORY_PROMPT.length * 0.75,
-    `default (${DEFAULT_TRAJECTORY_PROMPT.length}) should be well under elaborate (${ELABORATE_TRAJECTORY_PROMPT.length})`,
-  );
-
-  // Every preset must keep the custom-instructions hook, or per-user lens instructions break.
-  for (const [name, tpl] of Object.entries(TRAJECTORY_PROMPT_PRESETS)) {
-    assert.ok(tpl.includes("{{CUSTOM_INSTRUCTIONS}}"), `preset "${name}" lost {{CUSTOM_INSTRUCTIONS}}`);
   }
 });

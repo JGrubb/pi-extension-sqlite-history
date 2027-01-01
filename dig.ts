@@ -1,20 +1,18 @@
 /**
  * Topic-scoped history dig, for handoffs.
  *
- * The trajectory answers "what have I been doing lately" (a time-scoped reflection).
- * This answers "where did we leave off on X, and what's still open" (a topic-scoped dig).
+ * Answers "where did we leave off on X?" using SQL only — never an LLM call.
+ * Evidence comes from four independent channels so a topic is found even when
+ * the wording drifts:
  *
- * Design: gather evidence with SQL only — never an LLM — then hand the assembled
- * evidence to one synthesis call. Evidence comes from four independent channels so a
- * topic is found even when the wording drifts:
- *
- *   1. history_search    — FTS5 (+ semantic when available) over messages and tool calls
- *   2. target_path       — files touched under a matching repo/path
+ *   1. FTS5 search        — over human messages and tool calls
+ *   2. target_path        — files touched under a matching repo/path
  *   3. tool_calls.command — CLI invocations (tickets, buckets, tables)
- *   4. session inventory — which sessions touched the topic, and when
+ *   4. session inventory  — which sessions touched the topic, and when
  *
- * The first pass is intentionally over-inclusive; the timeline is then ordered so the
- * synthesis prompt can reason about where the thread actually stopped.
+ * The first pass is intentionally over-inclusive; the timeline and anchors are
+ * returned straight to the active model so it can reason about where the thread
+ * stopped and what remains open.
  */
 
 import type { DatabaseSync } from "node:sqlite";
