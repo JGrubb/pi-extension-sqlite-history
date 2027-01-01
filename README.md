@@ -18,19 +18,31 @@ Every session, turn, message, and tool call gets mirrored into `~/.pi/agent/hist
 - **Node.js >= 22.5.0** (for built-in `node:sqlite`)
 - **Optional:** Ollama, an OpenAI-compatible server, or a local script if you want semantic search
 
-## Install
+## Install & quick start
 
 ```bash
 pi install git:github.com/JGrubb/pi-extension-sqlite-history
 ```
 
-Or try it for one session:
+Then open Pi and run the bundled onboarding skill:
+
+```text
+/skill:history-onboarding
+```
+
+It walks you through setup end-to-end:
+1. Checks what you already have installed and asks whether you want **Ollama** or the **local `fastembed` script** (no background daemon), an OpenAI-compatible endpoint, or keyword-only search.
+2. Installs/warms your chosen embedding backend and updates `~/.pi/agent/settings.json`.
+3. Imports your existing **Pi** sessions and/or **Claude** history (Claude Code, Claude Desktop/Cowork, claude.ai exports).
+4. Generates embeddings and verifies search works.
+
+Prefer to try it for a single session without installing?
 
 ```bash
 pi -e git:github.com/JGrubb/pi-extension-sqlite-history
 ```
 
-Once inside Pi, run `/skill:history-onboarding` for a guided setup (picks/installs an embedding backend and imports your Pi and/or Claude history), or manually run `/history-reindex` and `/history-embed`.
+Or skip the skill and set up manually with `/history-reindex` and `/history-embed`.
 
 ## Tools the model gets
 
