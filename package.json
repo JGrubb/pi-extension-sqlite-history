@@ -1,7 +1,7 @@
 {
   "name": "pi-extension-sqlite-history",
-  "version": "0.5.0",
-  "description": "Local SQLite + FTS5 + Ollama semantic search extension for Pi session transcripts, turns, and tool calls",
+  "version": "0.6.0",
+  "description": "Local SQLite + FTS5 + pluggable semantic search extension for Pi session transcripts, turns, and tool calls",
   "type": "module",
   "keywords": [
     "pi-package"
@@ -26,6 +26,9 @@
   "pi": {
     "extensions": [
       "./index.ts"
+    ],
+    "skills": [
+      "./skills"
     ],
     "changelogPath": "./CHANGELOG.md"
   }

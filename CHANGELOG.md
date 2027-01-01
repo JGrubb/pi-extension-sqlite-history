@@ -2,6 +2,14 @@
 
 All notable changes to `pi-extension-sqlite-history` are documented in this file.
 
+## [0.6.0] - 2027-01-01
+
+### Added
+- **Bundled `history-onboarding` skill** (`skills/history-onboarding/SKILL.md`, registered via `pi.skills` in `package.json`). Walks new users through picking an embedding backend (explicitly asking whether they want Ollama or the zero-daemon local `fastembed` script, plus OpenAI-compatible or keyword-only), importing Pi and/or Claude history (Claude Code, Desktop/Cowork, claude.ai exports), embedding turns, and verifying search.
+
+### Changed
+- Tightened `README.md` into plain language and fixed two inaccuracies (`/history-embed` now describes the configured provider instead of only Ollama; `dbPath` example uses a full path since `db.ts` does not expand `~`).
+
 ## [0.5.0] - 2027-01-01
 
 ### Removed
